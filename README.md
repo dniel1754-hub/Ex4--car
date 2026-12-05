@@ -1,111 +1,106 @@
-🏎️ The Amazing Race: Autonomous FPV Mini RC Car
+# 🏎️ The Amazing Race: Autonomous FPV Mini RC Car
 
-A complete, beginner-friendly, real-time autonomous driving system for a mini remote-controlled (RC) car—controlled entirely by your computer and operated right from your smartphone.
+> **A complete, beginner-friendly, real-time autonomous driving system for a mini remote-controlled (RC) car — controlled entirely by a computer and operated right from your smartphone.**
 
-🌟 What Is This Project? (Plain English Explanation)
+---
 
-Imagine putting a tiny live-streaming camera on the roof of a toy race car so you can see the track from the driver's seat. This is called FPV (First-Person View).
+## 🌟 What Is This Project? (Plain-English Overview)
 
-Normally, a human uses a remote control to steer the car. In this project, we remove the human driver completely. Instead, a computer watches the live video feed, figures out where the road is in real time, and sends steering and speed commands back to the car automatically.
+Imagine placing a tiny live-streaming camera on the roof of a toy race car so you can see the track from the driver's seat. This is called **FPV (First-Person View)**.
 
-The Goal: Complete as many full laps around a racing mat as possible in 1 minute without ever leaving the lane.
+Normally, a human holds a remote control and steers the car. In this project, we remove the human driver completely (**No Human in the Loop**). Instead, your computer watches the live video feed in real time, figures out where the road is, and automatically sends steering and speed commands back to the car.
 
-The Minimum Passing Bar: Complete at least 1 full lap in under 1 minute without going off-track—even if the track layout changes!
+- **🎯 Ultimate Goal:** Complete as many full laps around the track as possible in **1 minute** without ever leaving the lane.
+- **✅ Minimum Passing Requirement:** Complete at least **1 full lap in under 1 minute** without going off-track — even if the track layout changes!
+- **💡 Philosophy (KISS — Keep It Simple, Stupid):** Everything in this repository is designed to be easy to understand, fun to use, and operable by anyone — **no programming background required**.
 
-The Philosophy (KISS — Keep It Simple, Stupid): Everything in this repository is designed to be easy to understand, fun to use, and operable by any student—even with zero programming background.
+---
 
-🧠 How Does the Car "Think"?
+## 🧠 How Does the Car "Think"?
 
-Our system works in a continuous, lightning-fast loop (30+ times every second), just like a real human driver:
+Every fraction of a second (30+ times per second), the system runs a simple 4-step loop:
 
-  [ 📷 FPV Camera ] 
-         │  (1. Sees the road)
-         ▼
-  [ 👁️ Hybrid Perception ] ──► Finds the center of the lane & draws a Yellow Line
-         │  (2. Measures how far off-center the car is)
-         ▼
-  [ 🧠 Smart Controller ]  ──► Calculates Wheel (%) and Speed (%) + Checks Safety
-         │  (3. Sends commands automatically)
-         ▼
-  [ 🏎️ Mini RC Car ]       ──► Steers and drives itself! (No human touching the controls)
+```text
+┌───────────────────┐     ┌───────────────────────┐     ┌──────────────────────┐     ┌──────────────────┐
+│  1. FPV Camera    │ ──▶ │  2. Hybrid Vision     │ ──▶ │  3. PID Controller   │ ──▶ │  4. RC Car / Sim │
+│  (Live Video)     │     │  (Find Yellow Center) │     │  (Wheel% & Speed%)   │     │  (Drive + Record)│
+└───────────────────┘     └───────────────────────┘     └──────────────────────┘     └──────────────────┘
+                                                                   │
+                                                                   ▼
+                                                        ┌──────────────────────┐
+                                                        │  📱 Smartphone App   │
+                                                        │  Start/Stop + Tuning │
+                                                        └──────────────────────┘
+```
 
+1. **See the Road (Hybrid Perception):** Using **OpenCV**, the computer looks at the bottom half of the video (ignoring chairs and room background), spots the white dashed center line and red-and-white curbs, and draws a smooth **yellow center line** on the screen. If the dashed line disappears for a split second, a built-in **memory/smoothing mechanism** remembers where the road was.
+2. **Decide How to Steer (PID Controller + Adaptive Speed):** The computer measures how far the car is from the yellow line and calculates two numbers:
+   - **Wheel (`0%–100%`):** `50%` means straight ahead, above `50%` steers right (e.g., `55%` is slightly right), below `50%` steers left.
+   - **Speed (`0%–100%`):** Automatically speeds up on straightaways and slows down before sharp turns. *(No reverse needed.)*
+3. **Stay Safe (Automatic Failsafe):** If the video signal drops for more than `0.5` seconds or the road is completely lost, the car immediately stops (`Speed: 0%`) so it won't crash.
+4. **Record Everything:** Every race automatically saves 3 synchronized files: the **original video**, the **overlay video** (with the yellow line and `Wheel`/`Speed` numbers), and a **CSV telemetry log**.
 
-Seeing the Road (Hybrid Perception): Using computer vision (OpenCV), the computer looks at the bottom half of the video (ignoring chairs and people in the room), finds the white dashed center line and track edges, and draws a bright yellow center line on the screen. If the dashed line disappears for a split second, a built-in memory & smoothing system remembers where the road was so the car doesn't panic.
+---
 
-Deciding How to Drive (PID Controller + Adaptive Speed):
+## ✨ Key Features
 
-Steering (Wheel): Measured from 0% (full left) to 100% (full right), where 50% means driving straight ahead. The controller smoothly steers the car back toward the yellow line.
+| Feature | What It Does |
+| :--- | :--- |
+| **👁️ Real-Time Lane Overlay** | Draws the detected lane center in yellow and displays live `Wheel %` and `Speed %` directly on the video feed. |
+| **🎮 Custom FPV Simulator** | A lightweight, built-in simulator that mimics the real racing mat and FPV camera angle — test and practice without needing the physical car. |
+| **📱 Smartphone Web App (KISS)** | Open a simple webpage on your phone to press **Start / Stop**, watch the live video, and track the 1-minute race timer. |
+| **🎚️ Live Tuning Sliders** | Adjust steering sensitivity and max speed directly from your phone during testing — no code editing required! |
+| **🛡️ Automatic Failsafe** | Instantly halts the car (`Speed: 0%`) if the camera feed freezes or the car loses sight of the track. |
+| **📊 Complete Race Recording** | Automatically exports `original.mp4`, `overlay.mp4`, and `commands.csv` (`<time, frame, wheel, speed>`) at the original video FPS. |
 
-Speed (Speed): Measured from 0% (stop) to 100% (full throttle). The car automatically speeds up on straightaways and slows down for sharp turns so it stays safely inside the lane. (No reverse gear is needed!)
+---
 
-Automatic Safety Net (Failsafe): If the camera signal freezes for more than 0.5 seconds or the car completely loses sight of the track, the system automatically hits the brakes (Speed: 0%) to prevent crashes.
+## 🛠️ Technology Stack
 
-📱 Smartphone Web App (With Live Tuning!)
+- **Core Language:** Python 3
+- **Computer Vision:** OpenCV & NumPy
+- **Web Server & Mobile App:** FastAPI, WebSockets / MJPEG streaming, HTML5 / CSS / JavaScript
+- **Simulation:** Custom lightweight FPV Simulator (Python / Pygame or WebGL / Three.js)
 
-You don't need to touch a single line of code to run a race. The project includes a simple web app that opens right in your smartphone's browser:
+---
 
-Live Video Feed: Watch what the car sees in real time, complete with the yellow center line and live Wheel / Speed percentages.
+## 📁 Project Structure
 
-One-Tap Control: Big, friendly Start / Stop buttons and a 1-Minute Race Timer.
-
-Live Tuning Sliders: Need to adjust how aggressively the car steers or its top speed because the classroom lighting or floor grip changed? Just slide a bar on your phone—no restarting required!
-
-Automatic Race Recorder: Every race automatically saves 3 synchronized files:
-
-original.mp4 — The raw video from the car's camera.
-
-overlay.mp4 — The video with the yellow center line and Wheel/Speed numbers drawn on top.
-
-commands.csv — A spreadsheet recording <time, frame, wheel, speed> for every single video frame.
-
-🎮 Custom FPV Simulator
-
-Before putting the real physical car on the track, we test and perfect our driving brain inside a custom, lightweight FPV simulator. It mimics the exact low-angle camera view, dashed white lines, and red-and-white curbs of our physical racing mat—allowing us to test new track layouts safely and rapidly.
-
-📁 Repository Structure
-
+```text
 ├── docs/
-│   ├── SOW.md                  # Statement of Work (Project plan, milestones & boundaries)
-│   ├── SRS.md                  # Software Requirements Specification (Detailed technical rules)
-│   └── sim_review.md           # Technical review of FPV simulators
+│   ├── SOW.md                # Statement of Work (Project plan, milestones & boundaries)
+│   ├── SRS.md                # Software Requirements Specification (Detailed technical rules)
+│   └── sim_review.md         # Short technical review of related FPV simulators
 ├── src/
-│   ├── perception.py           # Road detection, memory fallback & yellow line overlay
-│   ├── controller.py           # PID steering, adaptive speed & Failsafe logic
-│   ├── recorder.py             # Saves original video, overlay video & CSV logs
-│   ├── simulator/              # Custom lightweight FPV car simulator
-│   └── web_app/                # FastAPI server & smartphone web interface (Live Tuning)
-├── tests/                      # Automated tests & performance benchmarks
-├── recordings/                 # Saved race videos and CSV data
-├── requirements.txt            # List of required Python packages
-└── README.md                   # You are here!
+│   ├── perception.py         # Hybrid lane detection (OpenCV + memory/smoothing) & overlay
+│   ├── controller.py         # PID steering, adaptive speed & Failsafe logic
+│   ├── recorder.py           # Synchronized video (raw + overlay) and CSV logger
+│   ├── simulator/            # Custom lightweight FPV simulator
+│   └── web_app/              # FastAPI server & mobile-friendly Live Tuning UI
+├── tests/                    # Unit tests, simulation tests & benchmark scripts
+├── recordings/               # Saved race outputs (original.mp4, overlay.mp4, commands.csv)
+├── requirements.txt          # Python dependencies
+└── README.md                 # You are here!
+```
 
+---
 
-🚀 Quick Start Guide (For Anyone!)
+## 🚀 Quick Start (3 Simple Steps)
 
-Step 1: Install Prerequisites
+> [!TIP]
+> You don't need to be a programmer to run the car! Just follow these three steps.
 
-Make sure you have Python 3.10+ installed on your computer. Open your terminal (or Command Prompt) inside the project folder and run:
-
+### 1. Install Requirements
+Open your terminal in the project folder and run:
+```bash
 pip install -r requirements.txt
+```
 
-
-Step 2: Launch the System
-
-Start the web server by running:
-
+### 2. Start the System
+Launch the web server:
+```bash
 uvicorn src.web_app.main:app --host 0.0.0.0 --port 8000
+```
 
-
-Step 3: Connect Your Smartphone
-
-Make sure your phone and computer are on the same Wi-Fi network.
-
-Open your phone's browser (Safari / Chrome) and type: http://<YOUR_COMPUTER_IP>:8000
-
-Press Start Autonomous Race and watch the car drive itself!
-
-📚 Project Documentation
-
-📋 Statement of Work (SOW) — What we are building, our step-by-step milestones, and what is in/out of scope.
-
-📐 Software Requirements Specification (SRS) — Exact functional, safety, and performance requirements.
+### 3. Control from Your Smartphone
+1. Make sure your phone and computer are on the **
