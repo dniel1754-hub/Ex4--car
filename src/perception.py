@@ -1,0 +1,637 @@
+"""Hybrid OpenCV lane perception with EMA smoothing and memory fallback.
+
+Covers SRS requirements:
+- FR-02: Lower-frame ROI crop (ignores indoor lab background clutter).
+- FR-03: HSV white dashed center-line detection + 2nd-degree polynomial fit.
+- FR-04: EMA smoothing and multi-frame memory hold across dash gaps / glare.
+- FR-05: Yellow lane-center overlay, Wheel/Speed readout, and Failsafe banner.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from src.config import SystemConfig
+
+# Standard BGR colors used in overlays.
+COLOR_YELLOW = (0, 255, 255)
+COLOR_YELLOW_MEMORY = (0, 210, 255)
+COLOR_GREEN_HUD = (70, 255, 70)
+COLOR_RED_ALERT = (40, 40, 235)
+COLOR_WHITE = (255, 255, 255)
+COLOR_DARK_BG = (18, 18, 18)
+
+
+@dataclass
+class PerceptionResult:
+    """Output produced for every input FPV frame."""
+
+    detected: bool
+    used_memory: bool
+    has_estimate: bool
+    error: float  # Normalized Cross-Track Error in [-1.0, 1.0] (+ => lane is right)
+    target_point: Optional[Tuple[int, int]]
+    lane_points: List[Tuple[int, int]] = field(default_factory=list)
+    slice_centroids: List[Tuple[int, int]] = field(default_factory=list)
+    poly_coeffs: Optional[Tuple[float, float, float]] = None  # x = a*yn^2 + b*yn + c
+    curvature: float = 0.0
+    lost_frames: int = 0
+    source_cue: str = "none"  # "white_center" | "curb_midpoint" | "memory" | "none"
+    confidence: float = 0.0
+    roi_bounds: Tuple[int, int] = (0, 0)  # (roi_top, roi_bottom)
+    processing_ms: float = 0.0
+    debug_mask: Optional[np.ndarray] = None
+
+
+class LaneDetector:
+    """Fast CPU-friendly lane-center detector tailored for the FPV racing mat.
+
+    Pipeline per frame:
+      1. Crop lower ROI below the horizon.
+      2. Convert ROI to HSV and threshold crisp white markings (rejecting dark
+         asphalt, faint grey chevrons, and high-saturation yellow crossings).
+      3. Detect red border tiles and suppress white connected components that
+         directly border red so sharp-turn red-and-white curbs do not hijack the
+         center-line tracker.
+      4. Scan 5-8 horizontal slices bottom-to-top using continuity tracking to
+         extract center-line centroids (with optional red-curb midpoint fallback).
+      5. Fit a 2nd-degree polynomial (or linear fallback with 2 points) and
+         stabilize coefficients via Exponential Moving Average (EMA).
+      6. Hold the last valid lane estimate during momentary dropouts while
+         incrementing ``lost_frames`` (resetting to 0 on re-detection).
+    """
+
+    def __init__(self, config: Optional[SystemConfig] = None) -> None:
+        self.config = config if config is not None else SystemConfig()
+        self._ema_coeffs: Optional[np.ndarray] = None
+        self._last_frame_width: Optional[int] = None
+        self._last_top_y_norm: float = 0.0
+        self.lost_frames: int = 0
+        self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+    def reset(self) -> None:
+        """Clear temporal smoothing memory and dropout counter."""
+        self._ema_coeffs = None
+        self._last_frame_width = None
+        self._last_top_y_norm = 0.0
+        self.lost_frames = 0
+
+    def process(self, frame: np.ndarray) -> PerceptionResult:
+        """Detect the lane center in a single BGR video frame."""
+        t0 = time.perf_counter()
+        if frame is None or frame.size == 0:
+            raise ValueError("Input frame is empty or None.")
+
+        cfg = self.config.snapshot()
+        h, w = frame.shape[:2]
+
+        # Reset polynomial memory if input video resolution changed mid-run.
+        if self._last_frame_width is not None and self._last_frame_width != w:
+            self.reset()
+        self._last_frame_width = w
+
+        roi_top = max(0, min(h - 10, int(round(h * cfg.roi_top_ratio))))
+        roi_bottom = max(roi_top + 10, min(h, int(round(h * cfg.roi_bottom_ratio))))
+        roi_h = roi_bottom - roi_top
+        roi = frame[roi_top:roi_bottom, :]
+
+        # Slight blur suppresses JPEG / wireless FPV noise before thresholding.
+        blurred = cv2.GaussianBlur(roi, (3, 3), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+
+        white_mask = self._build_white_mask(hsv, cfg)
+        red_mask: Optional[np.ndarray] = None
+        if cfg.exclude_red_curbs or cfg.use_curb_fallback:
+            red_mask = self._build_red_mask(hsv, cfg)
+
+        if cfg.exclude_red_curbs and red_mask is not None:
+            white_mask = self._suppress_curb_white(white_mask, red_mask, w, cfg)
+
+        # Extract candidate centroids bottom-to-top from horizontal slices.
+        slice_pts = self._extract_white_centroids(white_mask, roi_top, roi_h, w, cfg)
+        source_cue = "white_center"
+
+        # Optional fallback: infer track center from left + right red curb edges.
+        if len(slice_pts) < 2 and cfg.use_curb_fallback and red_mask is not None:
+            curb_pts = self._extract_curb_midpoints(red_mask, roi_top, roi_h, w, cfg)
+            if len(curb_pts) > len(slice_pts):
+                slice_pts = curb_pts
+                source_cue = "curb_midpoint"
+
+        # Fit polynomial and update EMA / memory state.
+        raw_coeffs = self._fit_polynomial(slice_pts, roi_top, roi_h, cfg)
+        if raw_coeffs is not None:
+            self.lost_frames = 0
+            detected = True
+            used_memory = False
+            if self._ema_coeffs is None:
+                self._ema_coeffs = raw_coeffs
+            else:
+                a = cfg.ema_alpha
+                self._ema_coeffs = a * raw_coeffs + (1.0 - a) * self._ema_coeffs
+
+            min_y = min(py for _, py in slice_pts)
+            top_yn = max(0.0, min(0.75, (min_y - roi_top) / float(roi_h) - 0.08))
+            self._last_top_y_norm = 0.5 * top_yn + 0.5 * self._last_top_y_norm
+            confidence = min(1.0, len(slice_pts) / float(max(3, cfg.num_slices - 1)))
+        else:
+            self.lost_frames += 1
+            detected = False
+            if self._ema_coeffs is not None:
+                used_memory = True
+                source_cue = "memory"
+                decay = max(0.0, 1.0 - self.lost_frames / float(cfg.max_lost_frames + 1))
+                confidence = 0.5 * decay
+            else:
+                used_memory = False
+                source_cue = "none"
+                confidence = 0.0
+
+        has_estimate = self._ema_coeffs is not None
+        lane_points: List[Tuple[int, int]] = []
+        target_point: Optional[Tuple[int, int]] = None
+        error = 0.0
+        curvature = 0.0
+        coeffs_tuple: Optional[Tuple[float, float, float]] = None
+
+        if has_estimate and self._ema_coeffs is not None:
+            a_c, b_c, c_c = (
+                float(self._ema_coeffs[0]),
+                float(self._ema_coeffs[1]),
+                float(self._ema_coeffs[2]),
+            )
+            coeffs_tuple = (a_c, b_c, c_c)
+            curvature = abs(a_c) / max(1.0, float(w))
+
+            # Sample smooth polyline from near-top of ROI down to bottom of ROI.
+            draw_top_yn = max(0.05, min(self._last_top_y_norm, cfg.lookahead_ratio * 0.6))
+            y_norms = np.linspace(draw_top_yn, 1.0, num=28)
+            xs = a_c * (y_norms ** 2) + b_c * y_norms + c_c
+            ys = roi_top + y_norms * roi_h
+            for x_val, y_val in zip(xs, ys):
+                if -0.15 * w <= x_val <= 1.15 * w:
+                    px = int(round(max(0.0, min(float(w - 1), float(x_val)))))
+                    py = int(round(max(float(roi_top), min(float(roi_bottom - 1), float(y_val)))))
+                    lane_points.append((px, py))
+
+            # Evaluate lookahead point for Cross-Track Error e(t) in [-1, 1].
+            la_yn = cfg.lookahead_ratio
+            x_target = a_c * (la_yn ** 2) + b_c * la_yn + c_c
+            y_target = int(round(roi_top + la_yn * roi_h))
+            half_w = w * 0.5
+            error = float(np.clip((x_target - half_w) / half_w, -1.0, 1.0))
+            tx = int(round(max(0.0, min(float(w - 1), x_target))))
+            target_point = (tx, y_target)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return PerceptionResult(
+            detected=detected,
+            used_memory=used_memory,
+            has_estimate=has_estimate,
+            error=error,
+            target_point=target_point,
+            lane_points=lane_points,
+            slice_centroids=slice_pts,
+            poly_coeffs=coeffs_tuple,
+            curvature=curvature,
+            lost_frames=self.lost_frames,
+            source_cue=source_cue,
+            confidence=confidence,
+            roi_bounds=(roi_top, roi_bottom),
+            processing_ms=elapsed_ms,
+            debug_mask=white_mask if cfg.draw_debug else None,
+        )
+
+    def _build_white_mask(self, hsv: np.ndarray, cfg: SystemConfig) -> np.ndarray:
+        """Threshold bright low-saturation white lane markings."""
+        lower = np.array([0, 0, cfg.white_v_min], dtype=np.uint8)
+        upper = np.array([180, cfg.white_s_max, 255], dtype=np.uint8)
+        mask = cv2.inRange(hsv, lower, upper)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._morph_kernel)
+        return mask
+
+    def _build_red_mask(self, hsv: np.ndarray, cfg: SystemConfig) -> np.ndarray:
+        """Threshold red curb tiles (wraps around hue 0 / 180 in OpenCV HSV)."""
+        low1 = np.array([0, cfg.red_s_min, cfg.red_v_min], dtype=np.uint8)
+        up1 = np.array([cfg.red_h_low_max, 255, 255], dtype=np.uint8)
+        low2 = np.array([cfg.red_h_high_min, cfg.red_s_min, cfg.red_v_min], dtype=np.uint8)
+        up2 = np.array([180, 255, 255], dtype=np.uint8)
+        mask = cv2.bitwise_or(cv2.inRange(hsv, low1, up1), cv2.inRange(hsv, low2, up2))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._morph_kernel)
+        return mask
+
+    @staticmethod
+    def _suppress_curb_white(
+        white_mask: np.ndarray,
+        red_mask: np.ndarray,
+        frame_w: int,
+        cfg: SystemConfig,
+    ) -> np.ndarray:
+        """Remove white connected components that physically border red curb tiles."""
+        if not np.any(red_mask):
+            return white_mask
+
+        radius = max(3, int(round(frame_w * cfg.red_touch_dilate_ratio)))
+        k_w = radius * 2 + 1
+        k_h = max(3, radius + (1 - radius % 2))
+        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_w, k_h))
+        red_halo = cv2.dilate(red_mask, dil_kernel)
+
+        num_labels, labels = cv2.connectedComponents(white_mask, connectivity=8)
+        if num_labels <= 1:
+            return white_mask
+
+        # Find all white component IDs overlapping the dilated red border.
+        touching_ids = np.unique(labels[red_halo > 0])
+        if touching_ids.size == 0:
+            return white_mask
+
+        keep = np.ones(num_labels, dtype=np.uint8) * 255
+        keep[0] = 0
+        keep[touching_ids] = 0
+        return keep[labels]
+
+    def _predict_prev_x(self, y_norm: float) -> Optional[float]:
+        """Evaluate previous-frame EMA polynomial at normalized ROI height."""
+        if self._ema_coeffs is None or self.lost_frames > 8:
+            return None
+        a_c, b_c, c_c = self._ema_coeffs
+        return float(a_c * (y_norm ** 2) + b_c * y_norm + c_c)
+
+    def _extract_white_centroids(
+        self,
+        white_mask: np.ndarray,
+        roi_top: int,
+        roi_h: int,
+        frame_w: int,
+        cfg: SystemConfig,
+    ) -> List[Tuple[int, int]]:
+        """Scan horizontal ROI slices bottom-to-top and track the center line."""
+        n = cfg.num_slices
+        slice_h = roi_h / float(n)
+        max_run_w = max(cfg.min_run_width_px + 2, int(round(frame_w * cfg.max_run_width_ratio)))
+        margin_x = frame_w * cfg.edge_margin_ratio
+        base_jump = frame_w * cfg.max_slice_jump_ratio
+
+        selected: List[Tuple[int, int]] = []
+        last_slice_idx: Optional[int] = None
+
+        # Iterate i = 0 (bottom slice, closest to car) -> n - 1 (top slice, lookahead).
+        for i in range(n):
+            y1 = int(round(roi_h - i * slice_h))
+            y0 = int(round(roi_h - (i + 1) * slice_h))
+            y0 = max(0, min(y1 - 1, y0))
+            band = white_mask[y0:y1, :]
+            if band.size == 0:
+                continue
+
+            band_h = y1 - y0
+            y_mid_roi = 0.5 * (y0 + y1)
+            y_mid_full = int(round(roi_top + y_mid_roi))
+            y_norm = y_mid_roi / float(roi_h)
+
+            # Find contiguous horizontal runs with active white pixels.
+            col_counts = np.count_nonzero(band, axis=0)
+            active = col_counts >= max(1, min(2, band_h // 4))
+            candidates = self._find_horizontal_runs(
+                active, col_counts, cfg.min_run_width_px, max_run_w, cfg.min_slice_pixels
+            )
+            if not candidates:
+                continue
+
+            prev_x = self._predict_prev_x(y_norm)
+
+            if not selected:
+                # Filter extreme outer borders unless prior lane was genuinely there.
+                anchor = prev_x if prev_x is not None else frame_w * 0.5
+                max_anchor_dist = frame_w * (0.30 if prev_x is not None else 0.42)
+                filtered = [
+                    c for c in candidates
+                    if (margin_x <= c[0] <= frame_w - margin_x)
+                    or (prev_x is not None and abs(c[0] - prev_x) < frame_w * 0.12)
+                ]
+                pool = filtered if filtered else candidates
+                best = min(pool, key=lambda c: abs(c[0] - anchor))
+                if abs(best[0] - anchor) <= max_anchor_dist:
+                    selected.append((int(round(best[0])), y_mid_full))
+                    last_slice_idx = i
+            else:
+                # Predict next slice x using damped linear extrapolation for sharp turns.
+                assert last_slice_idx is not None
+                gap = i - last_slice_idx
+                if len(selected) >= 2:
+                    dx = selected[-1][0] - selected[-2][0]
+                    dy = max(1.0, float(selected[-2][1] - selected[-1][1]))
+                    step_y = float(selected[-1][1] - y_mid_full)
+                    slope_step = np.clip((dx / dy) * step_y * 0.75, -base_jump, base_jump)
+                    expected_x = selected[-1][0] + float(slope_step)
+                else:
+                    expected_x = float(selected[-1][0])
+
+                if prev_x is not None:
+                    expected_x = 0.70 * expected_x + 0.30 * prev_x
+
+                jump_limit = min(frame_w * 0.45, base_jump * (1.0 + 0.55 * (gap - 1)))
+                best = min(candidates, key=lambda c: abs(c[0] - expected_x))
+                if abs(best[0] - expected_x) <= jump_limit:
+                    selected.append((int(round(best[0])), y_mid_full))
+                    last_slice_idx = i
+
+        return selected
+
+    @staticmethod
+    def _find_horizontal_runs(
+        active: np.ndarray,
+        col_counts: np.ndarray,
+        min_w: int,
+        max_w: int,
+        min_pixels: int,
+    ) -> List[Tuple[float, int, int]]:
+        """Return ``(weighted_cx, width, pixel_count)`` for valid white runs."""
+        if not np.any(active):
+            return []
+
+        # Pad with False to locate rising and falling edges cleanly in NumPy.
+        padded = np.empty(active.size + 2, dtype=np.uint8)
+        padded[0] = 0
+        padded[1:-1] = active.astype(np.uint8)
+        padded[-1] = 0
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+
+        runs: List[Tuple[float, int, int]] = []
+        for s, e in zip(starts, ends):
+            width = int(e - s)
+            if width < min_w or width > max_w:
+                continue
+            weights = col_counts[s:e]
+            total_px = int(weights.sum())
+            if total_px < min_pixels:
+                continue
+            xs = np.arange(s, e, dtype=np.float64)
+            cx = float(np.dot(xs, weights) / total_px)
+            runs.append((cx, width, total_px))
+        return runs
+
+    @staticmethod
+    def _extract_curb_midpoints(
+        red_mask: np.ndarray,
+        roi_top: int,
+        roi_h: int,
+        frame_w: int,
+        cfg: SystemConfig,
+    ) -> List[Tuple[int, int]]:
+        """Fallback: midpoint between left and right red curbs when both appear."""
+        n = cfg.num_slices
+        slice_h = roi_h / float(n)
+        mid_x = frame_w // 2
+        pts: List[Tuple[int, int]] = []
+
+        for i in range(n):
+            y1 = int(round(roi_h - i * slice_h))
+            y0 = max(0, int(round(roi_h - (i + 1) * slice_h)))
+            band = red_mask[y0:y1, :]
+            col_counts = np.count_nonzero(band, axis=0)
+            left_cols = np.flatnonzero(col_counts[:mid_x] >= 2)
+            right_cols = np.flatnonzero(col_counts[mid_x:] >= 2)
+            if left_cols.size >= 3 and right_cols.size >= 3:
+                inner_left = int(left_cols[-1])
+                inner_right = int(mid_x + right_cols[0])
+                if inner_right - inner_left >= int(frame_w * 0.20):
+                    cx = (inner_left + inner_right) // 2
+                    cy = int(round(roi_top + 0.5 * (y0 + y1)))
+                    pts.append((cx, cy))
+        return pts
+
+    def _fit_polynomial(
+        self,
+        slice_pts: List[Tuple[int, int]],
+        roi_top: int,
+        roi_h: int,
+        cfg: SystemConfig,
+    ) -> Optional[np.ndarray]:
+        """Fit ``x(y_norm) = a*y_norm^2 + b*y_norm + c`` from slice centroids."""
+        count = len(slice_pts)
+        if count == 0:
+            return None
+
+        xs = np.array([p[0] for p in slice_pts], dtype=np.float64)
+        ys = np.array([(p[1] - roi_top) / float(roi_h) for p in slice_pts], dtype=np.float64)
+        y_span = float(ys.max() - ys.min())
+
+        if count >= cfg.poly_min_points_quad and y_span >= 0.30:
+            coeffs = np.polyfit(ys, xs, deg=2)
+            return coeffs.astype(np.float64)
+
+        if count >= 2 and y_span >= 0.10:
+            slope, intercept = np.polyfit(ys, xs, deg=1)
+            return np.array([0.0, float(slope), float(intercept)], dtype=np.float64)
+
+        # Single detected dash: shift previous curve horizontally if available.
+        x0, y0 = float(xs[0]), float(ys[0])
+        if self._ema_coeffs is not None:
+            a_p, b_p, _ = self._ema_coeffs
+            c_new = x0 - a_p * (y0 ** 2) - b_p * y0
+            return np.array([float(a_p) * 0.5, float(b_p) * 0.7, float(c_new)], dtype=np.float64)
+        return np.array([0.0, 0.0, x0], dtype=np.float64)
+
+
+def draw_overlay(
+    frame: np.ndarray,
+    perception: PerceptionResult,
+    wheel: float,
+    speed: float,
+    status: str = "RUNNING",
+    failsafe_active: bool = False,
+    failsafe_reason: str = "",
+    fps: Optional[float] = None,
+    config: Optional[SystemConfig] = None,
+) -> np.ndarray:
+    """Render the yellow lane-center curve and Wheel/Speed HUD onto a frame copy."""
+    out = frame.copy()
+    h, w = out.shape[:2]
+    cfg = config.snapshot() if config is not None else SystemConfig()
+    scale = max(0.55, min(1.35, w / 640.0))
+
+    # 1. Optional debug markings (ROI line, slice centroids, lookahead vector).
+    roi_top, roi_bottom = perception.roi_bounds
+    if cfg.draw_debug and roi_bottom > roi_top:
+        cv2.line(out, (0, roi_top), (w, roi_top), (255, 190, 0), 1, cv2.LINE_AA)
+        for cx, cy in perception.slice_centroids:
+            cv2.circle(out, (cx, cy), max(4, int(5 * scale)), (255, 0, 255), -1, cv2.LINE_AA)
+
+    # 2. Yellow smooth lane-center curve (hidden once Failsafe declares lane lost).
+    if len(perception.lane_points) >= 2 and not (failsafe_active and perception.used_memory):
+        pts = np.array(perception.lane_points, dtype=np.int32)
+        thickness = max(3, int(round(cfg.overlay_line_thickness * scale)))
+        line_color = COLOR_YELLOW_MEMORY if perception.used_memory else COLOR_YELLOW
+
+        # Blend only inside the polyline's tight bounding box for low latency.
+        pad = thickness + 2
+        x0 = max(0, int(pts[:, 0].min()) - pad)
+        y0 = max(0, int(pts[:, 1].min()) - pad)
+        x1 = min(w, int(pts[:, 0].max()) + pad + 1)
+        y1 = min(h, int(pts[:, 1].max()) + pad + 1)
+        if x1 > x0 and y1 > y0:
+            sub = out[y0:y1, x0:x1]
+            glow = sub.copy()
+            local_pts = (pts - np.array([x0, y0], dtype=np.int32)).reshape((-1, 1, 2))
+            cv2.polylines(
+                glow,
+                [local_pts],
+                isClosed=False,
+                color=line_color,
+                thickness=thickness,
+                lineType=cv2.LINE_AA,
+            )
+            cv2.addWeighted(glow, 0.78, sub, 0.22, 0.0, sub)
+
+    if cfg.draw_debug and perception.target_point is not None:
+        tx, ty = perception.target_point
+        mid_x = w // 2
+        cv2.line(out, (mid_x, ty), (tx, ty), (0, 255, 0), 2, cv2.LINE_AA)
+        cv2.circle(out, (mid_x, ty), max(4, int(4 * scale)), (200, 200, 200), -1)
+        cv2.circle(out, (tx, ty), max(5, int(6 * scale)), (0, 140, 255), -1)
+
+    # 3. Wheel & Speed HUD readout (right side above road, matching assignment image).
+    wheel_text = f"Wheel: {round(wheel):d}%"
+    speed_text = f"Speed: {round(speed):d}%"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.85 * scale
+    font_thick = max(2, int(round(2.2 * scale)))
+
+    (wt_w, wt_h), _ = cv2.getTextSize(wheel_text, font, font_scale, font_thick)
+    (st_w, st_h), _ = cv2.getTextSize(speed_text, font, font_scale, font_thick)
+    box_w = max(wt_w, st_w) + int(24 * scale)
+    box_h = wt_h + st_h + int(30 * scale)
+
+    box_x = max(8, int(w * 0.57))
+    if box_x + box_w > w - 10:
+        box_x = max(8, w - box_w - 10)
+    box_y = max(int(44 * scale), int(h * 0.62) - box_h // 2)
+    if box_y + box_h > h - 10:
+        box_y = max(8, h - box_h - 10)
+
+    _blend_rect(out, (box_x, box_y), (box_x + box_w, box_y + box_h), COLOR_DARK_BG, 0.45)
+
+    text_color = (90, 90, 255) if failsafe_active else COLOR_GREEN_HUD
+    tx_pos = box_x + int(12 * scale)
+    ty_wheel = box_y + wt_h + int(10 * scale)
+    ty_speed = ty_wheel + st_h + int(10 * scale)
+    _put_shadow_text(out, wheel_text, (tx_pos, ty_wheel), font, font_scale, text_color, font_thick)
+    _put_shadow_text(out, speed_text, (tx_pos, ty_speed), font, font_scale, text_color, font_thick)
+
+    # 4. Compact status badge (top-left) and telemetry timing (top-right).
+    status_label = status
+    if perception.used_memory and not failsafe_active:
+        status_label = f"MEMORY HOLD ({perception.lost_frames}/{cfg.max_lost_frames})"
+    badge_color = (
+        COLOR_RED_ALERT
+        if failsafe_active
+        else (0, 165, 255)
+        if perception.used_memory
+        else (40, 160, 40)
+        if status == "RUNNING"
+        else (100, 100, 100)
+    )
+    _draw_pill(out, status_label, (10, 10), badge_color, scale * 0.55)
+
+    meta_parts = [f"{perception.processing_ms:.1f}ms"]
+    if fps is not None and fps > 0:
+        meta_parts.append(f"{fps:.0f} FPS")
+    meta_text = " | ".join(meta_parts)
+    (mw, _), _ = cv2.getTextSize(meta_text, font, 0.5 * scale, 1)
+    _draw_pill(out, meta_text, (max(10, w - mw - int(26 * scale)), 10), (45, 45, 45), scale * 0.50)
+
+    # 5. Optional debug HSV mask inset (bottom-left).
+    if cfg.draw_debug and perception.debug_mask is not None:
+        inset_w = max(80, w // 4)
+        inset_h = max(40, int(inset_w * perception.debug_mask.shape[0] / max(1, perception.debug_mask.shape[1])))
+        inset = cv2.resize(perception.debug_mask, (inset_w, inset_h), interpolation=cv2.INTER_NEAREST)
+        inset_bgr = cv2.cvtColor(inset, cv2.COLOR_GRAY2BGR)
+        y_end = h - 8
+        y_start = max(0, y_end - inset_h)
+        out[y_start:y_end, 8 : 8 + inset_w] = inset_bgr[: y_end - y_start, :inset_w]
+        cv2.rectangle(out, (8, y_start), (8 + inset_w, y_end), COLOR_WHITE, 1)
+
+    # 6. Failsafe active alert banner (FR-09).
+    if failsafe_active:
+        banner_h = max(40, int(52 * scale))
+        banner_y0 = int(42 * scale)
+        banner_y1 = min(h, banner_y0 + banner_h)
+        _blend_rect(out, (0, banner_y0), (w, banner_y1), COLOR_RED_ALERT, 0.82)
+
+        reason_map = {
+            "lane_lost": f"LANE LOST > {cfg.max_lost_frames} FRAMES",
+            "feed_stall": f"VIDEO STALLED > {cfg.max_feed_stall_sec:.1f}s",
+        }
+        detail = reason_map.get(failsafe_reason, failsafe_reason.upper())
+        msg = f"FAILSAFE ACTIVE - {detail}" if detail else "FAILSAFE ACTIVE"
+        b_scale = 0.65 * scale
+        (tw, th), _ = cv2.getTextSize(msg, font, b_scale, max(2, int(2 * scale)))
+        if tw > w - 20:
+            b_scale *= (w - 20) / float(tw)
+            (tw, th), _ = cv2.getTextSize(msg, font, b_scale, 2)
+        tx = max(10, (w - tw) // 2)
+        ty = banner_y0 + (banner_h + th) // 2 - 2
+        _put_shadow_text(out, msg, (tx, ty), font, b_scale, COLOR_WHITE, max(2, int(2 * scale)))
+
+    return out
+
+
+def _blend_rect(
+    img: np.ndarray,
+    top_left: Tuple[int, int],
+    bottom_right: Tuple[int, int],
+    color: Tuple[int, int, int],
+    alpha: float,
+) -> None:
+    """Alpha-blend a solid rectangle directly on its ROI slice (no full-frame copy)."""
+    h, w = img.shape[:2]
+    x0 = max(0, min(w, top_left[0]))
+    y0 = max(0, min(h, top_left[1]))
+    x1 = max(0, min(w, bottom_right[0]))
+    y1 = max(0, min(h, bottom_right[1]))
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = img[y0:y1, x0:x1]
+    tint = np.empty_like(roi)
+    tint[:] = color
+    cv2.addWeighted(tint, alpha, roi, 1.0 - alpha, 0.0, roi)
+
+
+def _put_shadow_text(
+    img: np.ndarray,
+    text: str,
+    org: Tuple[int, int],
+    font: int,
+    scale: float,
+    color: Tuple[int, int, int],
+    thickness: int,
+) -> None:
+    x, y = org
+    cv2.putText(img, text, (x + 2, y + 2), font, scale, COLOR_DARK_BG, thickness + 2, cv2.LINE_AA)
+    cv2.putText(img, text, (x, y), font, scale, color, thickness, cv2.LINE_AA)
+
+
+def _draw_pill(
+    img: np.ndarray,
+    text: str,
+    top_left: Tuple[int, int],
+    bg_color: Tuple[int, int, int],
+    font_scale: float,
+) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thick = max(1, int(round(font_scale * 2.4)))
+    (tw, th), _ = cv2.getTextSize(text, font, font_scale, thick)
+    pad_x, pad_y = 8, 6
+    x0, y0 = top_left
+    x1, y1 = x0 + tw + pad_x * 2, y0 + th + pad_y * 2
+    _blend_rect(img, (x0, y0), (x1, y1), bg_color, 0.78)
+    cv2.putText(img, text, (x0 + pad_x, y0 + pad_y + th), font, font_scale, COLOR_WHITE, thick, cv2.LINE_AA)

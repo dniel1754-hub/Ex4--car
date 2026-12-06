@@ -1,0 +1,15 @@
+# Core Computer Vision & Numerical Computing
+opencv-python>=4.9.0
+numpy>=1.26.0
+
+# Web Server & Smartphone App (FastAPI)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.7.0
+
+# Optional: BLE communication for physical mini RC car (Step 3)
+# bleak>=0.22.0
+
+# Testing & Benchmarking
+pytest>=8.0.0
+httpx>=0.27.0

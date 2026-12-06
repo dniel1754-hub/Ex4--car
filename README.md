@@ -103,4 +103,13 @@ uvicorn src.web_app.main:app --host 0.0.0.0 --port 8000
 ```
 
 ### 3. Control from Your Smartphone
-1. Make sure your phone and computer are on the **
+1. Make sure your phone and computer are on the **same Wi-Fi network**.
+2. Open your phone's browser and go to `http://<your-pc-ip>:8000`.
+3. Press **Start** to begin autonomous driving, toggle **Record Race** to save `original.mp4`, `overlay.mp4`, and `commands.csv`, and open **Live Tuning** if you want to adjust `Kp`, `Kd`, or `Max Speed` on the fly.
+
+### Quick Test on a Recorded FPV Video (Step 1 / Gate 0)
+```bash
+python run_video.py --input path/to/fpv_video.mp4
+```
+This saves synchronized `original.mp4`, `overlay.mp4` (yellow lane center + `Wheel %` + `Speed %`), and `commands.csv` (`time,frame,wheel,speed`) inside `recordings/<timestamp>/`.
+
