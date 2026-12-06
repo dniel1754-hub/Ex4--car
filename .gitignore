@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-generated race recordings and large video assets
+recordings/*
+!recordings/.gitkeep
+videos/*.mp4
+videos/*.avi
+videos/*.mov
+

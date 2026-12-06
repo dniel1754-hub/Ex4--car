@@ -1,0 +1,453 @@
+"""Background real-time race loop managing perception, control, MJPEG, and recording."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from src.car_interface import FrameSource, SimSource, create_source
+from src.config import SystemConfig
+from src.controller import ControlCommand, PIDController
+from src.perception import LaneDetector, PerceptionResult, draw_overlay
+from src.recorder import RaceRecorder, make_session_dir
+
+
+def _make_placeholder_frame(message: str = "NO VIDEO", w: int = 640, h: int = 360) -> np.ndarray:
+    """Render a clean dark status frame when no live frame is available yet."""
+    img = np.full((h, w, 3), 24, dtype=np.uint8)
+    lines = [line.strip() for line in message.splitlines() if line.strip()] or ["NO VIDEO"]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    y = max(60, h // 2 - (len(lines) - 1) * 18)
+    for idx, line in enumerate(lines[:5]):
+        scale = 0.75 if idx == 0 else 0.45
+        thick = 2 if idx == 0 else 1
+        color = (80, 95, 245) if idx == 0 else (200, 205, 215)
+        text = line[:78]
+        (tw, _), _ = cv2.getTextSize(text, font, scale, thick)
+        tx = max(12, (w - tw) // 2)
+        cv2.putText(img, text, (tx, y), font, scale, color, thick, cv2.LINE_AA)
+        y += 32 if idx == 0 else 24
+    return img
+
+
+class RaceEngine:
+    """Thread-safe real-time autonomous driving engine backing the Web UI."""
+
+    def __init__(self, config: SystemConfig, source: FrameSource) -> None:
+        self.config = config
+        self.source = source
+        self.detector = LaneDetector(config)
+        self.controller = PIDController(config)
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self._running: bool = False
+        self._record_enabled: bool = True
+        self._recorder: Optional[RaceRecorder] = None
+        self._rec_frame_idx: int = 0
+        self._race_start: Optional[float] = None
+        self._race_duration: float = float(config.race_duration_sec)
+        self._race_finished: bool = False
+        self._last_recording: Optional[Dict[str, Any]] = None
+        self._error: str = ""
+
+        self._pending_switch: Optional[Tuple[str, Dict[str, Any]]] = None
+        self._last_raw_frame: Optional[np.ndarray] = None
+        self._last_frame_ts: float = time.monotonic()
+
+        self._frame_id: int = 0
+        self._latest_jpeg: bytes = self._encode_jpeg(_make_placeholder_frame("INITIALIZING..."))
+        self._telemetry: Dict[str, Any] = {
+            "wheel": 50.0,
+            "speed": 0.0,
+            "status": "STOPPED",
+            "failsafe_active": False,
+            "failsafe_reason": "",
+            "lost_frames": 0,
+            "fps": 0.0,
+            "latency_ms": 0.0,
+            "laps": 0,
+            "best_lap": None,
+            "last_lap": None,
+            "departures": 0,
+        }
+
+    def start(self) -> None:
+        """Open the initial source and start the background control loop."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            try:
+                self.source.open()
+                self._error = ""
+            except Exception as exc:
+                self._error = str(exc)
+                self._publish_frame(_make_placeholder_frame(f"NO VIDEO\n{self._error}"))
+
+            self._last_frame_ts = time.monotonic()
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="race-engine", daemon=True)
+            self._thread.start()
+
+    def shutdown(self) -> None:
+        """Stop driving, close recorder and source, and join worker thread."""
+        self.stop_race()
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            self._close_recorder_locked()
+            try:
+                self.source.close()
+            except Exception:
+                pass
+
+    def start_race(self) -> Dict[str, Any]:
+        """Enable autonomous driving, reset 60s timer, and start recording if enabled."""
+        with self._lock:
+            self._close_recorder_locked()
+            self.detector.reset()
+            self.controller.reset()
+            if isinstance(self.source, SimSource):
+                self.source.reset()
+
+            cfg = self.config.snapshot()
+            self._race_duration = float(cfg.race_duration_sec)
+            self._race_start = time.monotonic()
+            self._race_finished = False
+            self._running = True
+            self._rec_frame_idx = 0
+            self._last_frame_ts = time.monotonic()
+
+            if self._record_enabled and self._last_raw_frame is not None:
+                self._open_recorder_locked(self._last_raw_frame.shape[1], self._last_raw_frame.shape[0])
+            return self.status()
+
+    def stop_race(self) -> Dict[str, Any]:
+        """Halt autonomous driving, center/stop car, and finalize any active recording."""
+        with self._lock:
+            was_running = self._running
+            self._running = False
+            self._race_start = None
+            if was_running:
+                try:
+                    self.source.send_command(50.0, 0.0)
+                except Exception:
+                    pass
+            self._close_recorder_locked()
+            self._telemetry["wheel"] = 50.0
+            self._telemetry["speed"] = 0.0
+            self._telemetry["status"] = "STOPPED"
+            return self.status()
+
+    def set_recording(self, enabled: bool) -> Dict[str, Any]:
+        """Toggle race recording preference (and open/close immediately if mid-race)."""
+        with self._lock:
+            self._record_enabled = bool(enabled)
+            if self._running:
+                if self._record_enabled and self._recorder is None and self._last_raw_frame is not None:
+                    self._rec_frame_idx = 0
+                    self._open_recorder_locked(
+                        self._last_raw_frame.shape[1], self._last_raw_frame.shape[0]
+                    )
+                elif not self._record_enabled and self._recorder is not None:
+                    self._close_recorder_locked()
+            return self.status()
+
+    def switch_source(self, kind: str, **kwargs: Any) -> Dict[str, Any]:
+        """Stop any active race and safely swap the active ``FrameSource``."""
+        self.stop_race()
+        # Wait briefly for loop thread to process swap cleanly in-thread.
+        with self._lock:
+            self._pending_switch = (kind, dict(kwargs))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._pending_switch is None:
+                    break
+            time.sleep(0.01)
+        return self.status()
+
+    def get_jpeg(self) -> Tuple[int, bytes]:
+        """Return ``(monotonic_frame_id, jpeg_bytes)`` for MJPEG/snapshot endpoints."""
+        with self._lock:
+            return self._frame_id, self._latest_jpeg
+
+    def status(self) -> Dict[str, Any]:
+        """Return JSON-serializable telemetry & race state snapshot."""
+        with self._lock:
+            now = time.monotonic()
+            if self._running and self._race_start is not None:
+                elapsed = max(0.0, now - self._race_start)
+                remaining = max(0.0, self._race_duration - elapsed)
+            else:
+                elapsed = 0.0
+                remaining = 0.0 if self._race_finished else float(self.config.race_duration_sec)
+
+            return {
+                "running": self._running,
+                "recording": self._recorder is not None and self._recorder.is_open,
+                "record_enabled": self._record_enabled,
+                "remaining_sec": round(remaining, 2),
+                "elapsed_sec": round(elapsed, 2),
+                "wheel": round(float(self._telemetry["wheel"]), 1),
+                "speed": round(float(self._telemetry["speed"]), 1),
+                "status": self._telemetry["status"],
+                "failsafe_active": bool(self._telemetry["failsafe_active"]),
+                "failsafe_reason": self._telemetry["failsafe_reason"],
+                "lost_frames": int(self._telemetry["lost_frames"]),
+                "fps": round(float(self._telemetry["fps"]), 1),
+                "latency_ms": round(float(self._telemetry["latency_ms"]), 2),
+                "source": self.source.name,
+                "laps": int(self._telemetry["laps"]),
+                "best_lap": self._telemetry["best_lap"],
+                "last_lap": self._telemetry["last_lap"],
+                "departures": int(self._telemetry["departures"]),
+                "last_recording": self._last_recording,
+                "error": self._error,
+                "race_finished": self._race_finished,
+            }
+
+    def _open_recorder_locked(self, w: int, h: int) -> None:
+        cfg = self.config.snapshot()
+        fps = self.source.fps if self.source.fps > 0 else 30.0
+        prefix = self.source.name.replace(":", "_")
+        out_dir = make_session_dir(cfg.recordings_dir, prefix=prefix)
+        self._recorder = RaceRecorder(out_dir, fps=fps, frame_size=(w, h))
+
+    def _close_recorder_locked(self) -> None:
+        if self._recorder is not None:
+            summary = self._recorder.close()
+            self._last_recording = summary.to_dict()
+            self._recorder = None
+
+    def _apply_pending_switch(self) -> None:
+        with self._lock:
+            pending = self._pending_switch
+            if pending is None:
+                return
+            kind, kwargs = pending
+            self._pending_switch = None
+
+            try:
+                self.source.close()
+            except Exception:
+                pass
+
+            self.detector.reset()
+            self.controller.reset()
+            self._last_raw_frame = None
+            self._race_finished = False
+
+            try:
+                new_src = create_source(kind, **kwargs)
+                new_src.open()
+                self.source = new_src
+                self._error = ""
+                self._last_frame_ts = time.monotonic()
+            except Exception as exc:
+                self._error = str(exc)
+                self._publish_frame(_make_placeholder_frame(f"SOURCE ERROR\n{self._error}"))
+
+    def _publish_frame(self, bgr: np.ndarray) -> None:
+        jpg = self._encode_jpeg(bgr)
+        with self._lock:
+            self._latest_jpeg = jpg
+            self._frame_id += 1
+
+    @staticmethod
+    def _encode_jpeg(bgr: np.ndarray, quality: int = 75) -> bytes:
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        return buf.tobytes() if ok else b""
+
+    def _run_loop(self) -> None:
+        fps_ema = 0.0
+        next_tick = time.monotonic()
+
+        while not self._stop_event.is_set():
+            self._apply_pending_switch()
+
+            with self._lock:
+                src = self.source
+                has_error = bool(self._error)
+            if has_error:
+                time.sleep(0.05)
+                continue
+
+            loop_start = time.monotonic()
+            item = src.read()
+            now = time.monotonic()
+
+            if item is None:
+                self._handle_missing_frame(src, now)
+                time.sleep(0.005)
+                continue
+
+            frame, frame_ts = item
+            self._last_frame_ts = frame_ts
+
+            with self._lock:
+                self._last_raw_frame = frame
+                running = self._running
+                rec_enabled = self._record_enabled
+                race_start = self._race_start
+                race_dur = self._race_duration
+
+                # Auto-stop race once 60-second timer expires.
+                if running and race_start is not None and (now - race_start) >= race_dur:
+                    self._running = False
+                    self._race_finished = True
+                    self._race_start = None
+                    running = False
+                    try:
+                        src.send_command(50.0, 0.0)
+                    except Exception:
+                        pass
+                    self._close_recorder_locked()
+
+                # Lazily open recorder on first frame if race started before a frame arrived.
+                if running and rec_enabled and self._recorder is None:
+                    self._rec_frame_idx = 0
+                    self._open_recorder_locked(frame.shape[1], frame.shape[0])
+
+            cfg = self.config.snapshot()
+            dt = (1.0 / max(1.0, src.fps)) if not src.is_live else None
+
+            t0 = time.perf_counter()
+            perception = self.detector.process(frame)
+            cmd = self.controller.compute(
+                perception,
+                dt=dt,
+                frame_age_sec=0.0,
+                enabled=running,
+            )
+            proc_ms = (time.perf_counter() - t0) * 1000.0
+            inst_fps = 1000.0 / max(0.5, proc_ms)
+            fps_ema = inst_fps if fps_ema == 0.0 else (0.2 * inst_fps + 0.8 * fps_ema)
+
+            overlay = draw_overlay(
+                frame=frame,
+                perception=perception,
+                wheel=cmd.wheel,
+                speed=cmd.speed,
+                status=cmd.status,
+                failsafe_active=cmd.failsafe_active,
+                failsafe_reason=cmd.failsafe_reason,
+                fps=min(fps_ema, 999.0),
+                config=cfg,
+            )
+
+            tel = src.telemetry()
+            if "lap_count" in tel:
+                best = tel.get("best_lap")
+                best_txt = f"{best:.1f}s" if best is not None else "--"
+                lap_txt = f"Lap: {tel['lap_count']}  Best: {best_txt}"
+                cv2.putText(overlay, lap_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (20, 20, 20), 3, cv2.LINE_AA)
+                cv2.putText(overlay, lap_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 240, 240), 1, cv2.LINE_AA)
+
+            if running:
+                try:
+                    src.send_command(cmd.wheel, cmd.speed)
+                except Exception:
+                    pass
+
+            with self._lock:
+                if running and self._recorder is not None and self._recorder.is_open:
+                    ts_rec = (
+                        (self._rec_frame_idx / max(1.0, src.fps))
+                        if not src.is_live
+                        else max(0.0, time.monotonic() - (self._race_start or time.monotonic()))
+                    )
+                    self._recorder.write_frame(
+                        original_frame=frame,
+                        overlay_frame=overlay,
+                        wheel=cmd.wheel,
+                        speed=cmd.speed,
+                        timestamp_sec=ts_rec,
+                    )
+                    self._rec_frame_idx += 1
+
+                self._telemetry.update(
+                    {
+                        "wheel": cmd.wheel,
+                        "speed": cmd.speed,
+                        "status": cmd.status,
+                        "failsafe_active": cmd.failsafe_active,
+                        "failsafe_reason": cmd.failsafe_reason,
+                        "lost_frames": perception.lost_frames,
+                        "fps": fps_ema,
+                        "latency_ms": proc_ms,
+                        "laps": int(tel.get("lap_count", 0)),
+                        "best_lap": tel.get("best_lap"),
+                        "last_lap": tel.get("last_lap"),
+                        "departures": int(tel.get("departures", 0)),
+                    }
+                )
+
+            self._publish_frame(overlay)
+
+            # Pace non-live sources (simulator / video replay) to their nominal FPS.
+            if not src.is_live:
+                frame_period = 1.0 / max(1.0, src.fps)
+                next_tick += frame_period
+                sleep_s = next_tick - time.monotonic()
+                if sleep_s > 0.0:
+                    time.sleep(min(0.1, sleep_s))
+                elif next_tick < time.monotonic() - 0.5:
+                    next_tick = time.monotonic()
+            else:
+                # Tiny yield so API threads remain snappy.
+                elapsed = time.monotonic() - loop_start
+                if elapsed < 0.002:
+                    time.sleep(0.002)
+
+    def _handle_missing_frame(self, src: FrameSource, now: float) -> None:
+        cfg = self.config.snapshot()
+        with self._lock:
+            running = self._running
+            last_raw = self._last_raw_frame
+            stall_age = now - self._last_frame_ts
+
+        if src.is_live and running and stall_age > cfg.max_feed_stall_sec:
+            cmd = self.controller.make_failsafe_command("feed_stall")
+            try:
+                src.send_command(cmd.wheel, cmd.speed)
+            except Exception:
+                pass
+            base = last_raw if last_raw is not None else _make_placeholder_frame("VIDEO STALLED")
+            empty_perc = PerceptionResult(
+                detected=False,
+                used_memory=False,
+                has_estimate=False,
+                error=0.0,
+                target_point=None,
+                lost_frames=self.detector.lost_frames,
+            )
+            overlay = draw_overlay(
+                frame=base,
+                perception=empty_perc,
+                wheel=cmd.wheel,
+                speed=cmd.speed,
+                status=cmd.status,
+                failsafe_active=True,
+                failsafe_reason="feed_stall",
+                config=cfg,
+            )
+            with self._lock:
+                self._telemetry.update(
+                    {
+                        "wheel": cmd.wheel,
+                        "speed": cmd.speed,
+                        "status": cmd.status,
+                        "failsafe_active": True,
+                        "failsafe_reason": "feed_stall",
+                    }
+                )
+            self._publish_frame(overlay)

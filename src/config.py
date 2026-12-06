@@ -32,6 +32,8 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
     "max_slice_jump_ratio": (0.05, 0.60),
     "ema_alpha": (0.05, 1.00),
     "lookahead_ratio": (0.05, 0.95),
+    "target_offset": (-0.80, 0.80),
+    "proc_width": (160, 1920),
     "poly_min_points_quad": (3, 12),
     "kp": (0.0, 5.0),
     "ki": (0.0, 2.0),
@@ -61,6 +63,7 @@ _INT_FIELDS = {
     "min_run_width_px",
     "min_slice_pixels",
     "poly_min_points_quad",
+    "proc_width",
     "max_lost_frames",
     "overlay_line_thickness",
 }
@@ -110,6 +113,8 @@ class SystemConfig:
     # --- Perception: Memory, Smoothing & Lookahead (FR-04) ---
     ema_alpha: float = 0.60
     lookahead_ratio: float = 0.42
+    target_offset: float = 0.0
+    proc_width: int = 640
 
     # --- Controller: PID Steering (FR-07) ---
     # Wheel = clip(50 + trim + u(t) * 50, 0, 100); 50 = straight, >50 = right.

@@ -88,9 +88,55 @@ class LaneDetector:
             raise ValueError("Input frame is empty or None.")
 
         cfg = self.config.snapshot()
+        orig_h, orig_w = frame.shape[:2]
+
+        if orig_w > cfg.proc_width:
+            scale_x = orig_w / float(cfg.proc_width)
+            proc_w = cfg.proc_width
+            proc_h = max(20, int(round(orig_h / scale_x)))
+            work = cv2.resize(frame, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+        else:
+            scale_x = 1.0
+            proc_w = orig_w
+            proc_h = orig_h
+            work = frame
+
+        res = self._process_core(work, cfg)
+
+        if scale_x != 1.0:
+            scale_y = orig_h / float(proc_h)
+            res.lane_points = [
+                (
+                    int(round(max(0.0, min(float(orig_w - 1), px * scale_x)))),
+                    int(round(max(0.0, min(float(orig_h - 1), py * scale_y)))),
+                )
+                for px, py in res.lane_points
+            ]
+            res.slice_centroids = [
+                (
+                    int(round(max(0.0, min(float(orig_w - 1), px * scale_x)))),
+                    int(round(max(0.0, min(float(orig_h - 1), py * scale_y)))),
+                )
+                for px, py in res.slice_centroids
+            ]
+            if res.target_point is not None:
+                tx, ty = res.target_point
+                res.target_point = (
+                    int(round(max(0.0, min(float(orig_w - 1), tx * scale_x)))),
+                    int(round(max(0.0, min(float(orig_h - 1), ty * scale_y)))),
+                )
+            roi_top_orig = max(0, min(orig_h - 10, int(round(orig_h * cfg.roi_top_ratio))))
+            roi_bottom_orig = max(roi_top_orig + 10, min(orig_h, int(round(orig_h * cfg.roi_bottom_ratio))))
+            res.roi_bounds = (roi_top_orig, roi_bottom_orig)
+
+        res.processing_ms = (time.perf_counter() - t0) * 1000.0
+        return res
+
+    def _process_core(self, frame: np.ndarray, cfg: SystemConfig) -> PerceptionResult:
+        """Core lane detection operating at normalized/processed frame resolution."""
         h, w = frame.shape[:2]
 
-        # Reset polynomial memory if input video resolution changed mid-run.
+        # Reset polynomial memory if processed resolution changed mid-run.
         if self._last_frame_width is not None and self._last_frame_width != w:
             self.reset()
         self._last_frame_width = w
@@ -184,11 +230,10 @@ class LaneDetector:
             x_target = a_c * (la_yn ** 2) + b_c * la_yn + c_c
             y_target = int(round(roi_top + la_yn * roi_h))
             half_w = w * 0.5
-            error = float(np.clip((x_target - half_w) / half_w, -1.0, 1.0))
+            error = float(np.clip((x_target - half_w) / half_w - cfg.target_offset, -1.0, 1.0))
             tx = int(round(max(0.0, min(float(w - 1), x_target))))
             target_point = (tx, y_target)
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return PerceptionResult(
             detected=detected,
             used_memory=used_memory,
@@ -203,7 +248,7 @@ class LaneDetector:
             source_cue=source_cue,
             confidence=confidence,
             roi_bounds=(roi_top, roi_bottom),
-            processing_ms=elapsed_ms,
+            processing_ms=0.0,
             debug_mask=white_mask if cfg.draw_debug else None,
         )
 

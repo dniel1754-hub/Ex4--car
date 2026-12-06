@@ -59,8 +59,8 @@ Every fraction of a second (30+ times per second), the system runs a simple 4-st
 
 - **Core Language:** Python 3
 - **Computer Vision:** OpenCV & NumPy
-- **Web Server & Mobile App:** FastAPI, WebSockets / MJPEG streaming, HTML5 / CSS / JavaScript
-- **Simulation:** Custom lightweight FPV Simulator (Python / Pygame or WebGL / Three.js)
+- **Web Server & Mobile App:** FastAPI, MJPEG streaming, HTML5 / CSS / JavaScript
+- **Simulation:** Custom lightweight FPV Simulator (OpenCV ground-plane homography + kinematic bicycle model)
 
 ---
 
@@ -68,19 +68,30 @@ Every fraction of a second (30+ times per second), the system runs a simple 4-st
 
 ```text
 ├── docs/
-│   ├── SOW.md                # Statement of Work (Project plan, milestones & boundaries)
-│   ├── SRS.md                # Software Requirements Specification (Detailed technical rules)
-│   └── sim_review.md         # Short technical review of related FPV simulators
+│   ├── SOW.md                   # Statement of Work (Project plan, milestones & boundaries)
+│   ├── SRS.md                   # Software Requirements Specification (FR-01..14, NFR-01..04)
+│   ├── sim_review.md            # Short technical review of related FPV simulators
+│   ├── testing_and_benchmark.md # Calibration, benchmark metrics & testing strategy
+│   ├── results_summary.md       # Benchmark numbers & official race log template
+│   └── images/                  # Sim-vs-real camera & overlay visual comparisons
 ├── src/
-│   ├── perception.py         # Hybrid lane detection (OpenCV + memory/smoothing) & overlay
-│   ├── controller.py         # PID steering, adaptive speed & Failsafe logic
-│   ├── recorder.py           # Synchronized video (raw + overlay) and CSV logger
-│   ├── simulator/            # Custom lightweight FPV simulator
-│   └── web_app/              # FastAPI server & mobile-friendly Live Tuning UI
-├── tests/                    # Unit tests, simulation tests & benchmark scripts
-├── recordings/               # Saved race outputs (original.mp4, overlay.mp4, commands.csv)
-├── requirements.txt          # Python dependencies
-└── README.md                 # You are here!
+│   ├── config.py                # Shared live-tunable parameters (PID, HSV, ROI, Failsafe)
+│   ├── perception.py            # Hybrid lane detection (OpenCV + EMA memory) & overlay
+│   ├── controller.py            # PID steering, adaptive speed & Failsafe logic
+│   ├── recorder.py              # Synchronized original.mp4, overlay.mp4 & commands.csv
+│   ├── car_interface.py         # Pluggable sources: VideoFileSource, SimSource, RealRCCarSource
+│   ├── race_engine.py           # Real-time background control loop & 60s race timer
+│   ├── simulator/               # Custom lightweight FPV simulator (track, car_model, camera, sim)
+│   └── web_app/                 # FastAPI server & mobile-friendly Live Tuning UI
+├── tests/                       # Pytest unit/integration suite & automated benchmark
+├── recordings/                  # Saved race outputs (original.mp4, overlay.mp4, commands.csv)
+├── videos/                      # Input FPV videos for offline testing & benchmarking
+├── start.py                     # One-command Smartphone Web App launcher
+├── run_video.py                 # CLI runner for recorded FPV videos (Gate 0 — Part 1)
+├── run_sim.py                   # CLI runner for closed-loop FPV simulator (Gate 0 — Part 2)
+├── pytest.ini
+├── requirements.txt
+└── README.md
 ```
 
 ---
@@ -91,25 +102,79 @@ Every fraction of a second (30+ times per second), the system runs a simple 4-st
 > You don't need to be a programmer to run the car! Just follow these three steps.
 
 ### 1. Install Requirements
-Open your terminal in the project folder and run:
 ```bash
 pip install -r requirements.txt
 ```
 
-### 2. Start the System
-Launch the web server:
+### 2. Launch the Smartphone Web App
+Start with the built-in FPV simulator (or pass `--source car` / `--source video`):
 ```bash
-uvicorn src.web_app.main:app --host 0.0.0.0 --port 8000
+python start.py
 ```
+*(Or run directly with uvicorn: `uvicorn src.web_app.main:app --host 0.0.0.0 --port 8000`.)*
 
 ### 3. Control from Your Smartphone
-1. Make sure your phone and computer are on the **same Wi-Fi network**.
-2. Open your phone's browser and go to `http://<your-pc-ip>:8000`.
-3. Press **Start** to begin autonomous driving, toggle **Record Race** to save `original.mp4`, `overlay.mp4`, and `commands.csv`, and open **Live Tuning** if you want to adjust `Kp`, `Kd`, or `Max Speed` on the fly.
+1. Make sure your phone and computer are on the **same Wi-Fi network** (or open `http://127.0.0.1:8000` on your PC).
+2. Open your phone's browser and go to the **`http://<LAN-IP>:8000`** address printed in the terminal.
+3. Tap **START RACE** to begin autonomous driving (60-second timer starts automatically), leave **REC ON** enabled to save synchronized race files, and expand **Live Tuning** if you want to adjust `Kp`, `Kd`, `Max Speed`, or HSV/ROI sliders on the fly.
 
-### Quick Test on a Recorded FPV Video (Step 1 / Gate 0)
+---
+
+## 🎮 Gate 0 Demos & CLI Tools
+
+### Real FPV Video Overlay (Gate 0 — Part 1)
+Drop any `.mp4` FPV video into `videos/` and run:
 ```bash
-python run_video.py --input path/to/fpv_video.mp4
+python run_video.py --input videos/<your_video>.mp4 --show --realtime
 ```
-This saves synchronized `original.mp4`, `overlay.mp4` (yellow lane center + `Wheel %` + `Speed %`), and `commands.csv` (`time,frame,wheel,speed`) inside `recordings/<timestamp>/`.
+Add `--debug` to inspect the ROI horizon line, horizontal slice centroids, and HSV white mask.
+
+### Closed-Loop FPV Simulator (Gate 0 — Part 2)
+Run 60 seconds of autonomous driving across `course_mat`, `oval`, or `wavy` (add `--mirror` to drive the reverse direction):
+```bash
+python run_sim.py --track course_mat --duration 60 --show --realtime
+```
+
+#### Sim-to-Real Camera & Overlay Comparison
+![Custom FPV Simulator vs Real RC Car Camera](docs/images/sim_vs_real.png)
+*Left: Custom FPV simulator rendering the racing mat (`640x360`, low roof mount). Right: Frame from the course starter-repository video (`videos/20260629103348.mp4`, plain lab floor) used to match camera perspective and horizon height.*
+
+![Simulator Autonomous Overlay](docs/images/sim_overlay.png)
+*Closed-loop autonomous driving in the simulator showing the yellow lane-center curve and live `Wheel %` / `Speed %` overlay.*
+
+---
+
+## 🚗 Connecting the Physical WiFi RC Car
+
+Built on the UDP + RTSP protocol from the course starter repository ([`naomital/my-car-control`](https://github.com/naomital/my-car-control)):
+
+1. Power on the mini RC car (the roof camera module broadcasts its WiFi hotspot).
+2. Connect your laptop to the car's WiFi network. Default car settings (`RealCarConfig` in `src/car_interface.py`):
+   - **Car IP:** `172.16.11.1`
+   - **Control Port:** `23458` (16-byte UDP heartbeat @ 20 Hz with XOR checksum)
+   - **Video Stream:** `rtsp://172.16.11.1/live/ch00_1`
+3. *(Optional sanity check)* Open `rtsp://172.16.11.1/live/ch00_1` in **VLC Media Player** (`Media > Open Network Stream`) to verify live video before running Python.
+4. **Bench safety check (wheels off the ground):** Launch `python start.py --source car`, verify `Wheel > 50%` turns right and `Speed > 0%` drives forward, then place the car on the track!
+
+---
+
+## 📊 Recordings, Testing & Benchmarks
+
+- **Race Recordings (`recordings/<session>_<timestamp>/`):** Every recorded run automatically exports three frame-synchronized files at the original video FPS:
+  1. `original.mp4` — Unmodified raw video
+  2. `overlay.mp4` — Processed video with yellow lane center, `Wheel %`, `Speed %`, and status/failsafe banner
+  3. `commands.csv` — Exact columns: `time,frame,wheel,speed`
+- **Run Unit & Integration Tests:**
+  ```bash
+  python -m pytest -q
+  ```
+- **Run Full Simulator & Video Benchmark:**
+  ```bash
+  python -m tests.benchmark
+  ```
+- **Auto-Tune Simulator PID & Lookahead Parameters:**
+  ```bash
+  python -m tests.benchmark --tune --trials 20 --track course_mat --seed 0
+  ```
+
 

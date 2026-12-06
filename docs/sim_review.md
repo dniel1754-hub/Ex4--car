@@ -65,7 +65,7 @@ Per the assignment guidelines and Software Requirements Specification (`docs/SRS
 
 We select the **Custom Lightweight FPV Simulator** (`src/simulator/`) because it maximizes **visual similarity to the real course mat**, guarantees **zero-friction setup (KISS)** for non-CS students, runs **well above 30 FPS on any laptop CPU**, supports **instant layout changes** (preset tracks including a replica of the physical course mat, a fast oval, and tight S-curves), and plugs directly into the exact same `src/perception.py`, `src/controller.py`, and `src/recorder.py` pipeline used for real FPV videos and the physical RC car.
 
-### Key Fidelity Parameters (to be implemented in Step 2)
-- **Track Layouts:** `course_mat` (replica of the multi-hairpin classroom vinyl mat), `oval` (baseline calibration loop), `figure_s` (alternating tight S-curves), and mirrored/reversed variants.
-- **Camera Geometry:** Low roof mount (`height ≈ 5.5 cm` scaled), slight downward pitch (`≈ 10°–14°`), horizontal FOV `≈ 85°–95°`, placing the horizon around `y ≈ 48%–54%` of frame height.
-- **Control Dynamics:** Direct `Wheel (0–100%)` and `Speed (0–100%)` input with configurable first-order actuator lag (`τ_steer`, `τ_speed`), maximum speed scaling, and optional frame-drop injection to test the automatic `0.5 s` Failsafe (`FR-09`).
+### Key Fidelity Parameters (Implemented in `src/simulator/`)
+- **Track Layouts:** `course_mat` (multi-curve racing mat replica), `oval` (baseline stadium loop), `wavy` (alternating S-curves), plus `--mirror` reversed variants.
+- **Camera Geometry:** Low roof mount (`cam_height_m = 0.065 m` / `6.5 cm`), downward pitch (`cam_pitch_deg = 4.0°`), horizontal FOV (`hfov_deg = 90.0°`), `640x360` resolution placing the horizon near `y ≈ 46%–48%` of frame height.
+- **Control Dynamics:** Direct `Wheel (0–100%)` and `Speed (0–100%)` input with kinematic bicycle steering (`wheelbase_m = 0.10 m`, `max_steer_deg = 30°`, `max_speed_mps = 1.2 m/s`), first-order actuator lag (`steer_tau_s = 0.08 s`, `speed_tau_s = 0.25 s`), and 1-frame command latency.

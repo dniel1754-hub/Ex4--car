@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>The Amazing Race — FPV RC Control</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">🏎️</span>
+        <div>
+          <h1>Amazing Race</h1>
+          <small id="source-label">sim:course_mat</small>
+        </div>
+      </div>
+      <span id="status-pill" class="pill pill-stopped">STOPPED</span>
+    </header>
+
+    <div id="failsafe-banner" class="failsafe-banner hidden">
+      ⚠️ FAILSAFE ACTIVE — <span id="failsafe-reason">EMERGENCY STOP</span>
+    </div>
+
+    <div id="error-banner" class="error-banner hidden"></div>
+
+    <section class="video-card">
+      <img id="stream-img" src="/video.mjpg" alt="Live FPV Overlay Stream" />
+      <div class="stream-meta">
+        <span id="fps-badge">0 FPS</span>
+        <span id="latency-badge">0.0 ms</span>
+      </div>
+    </section>
+
+    <section class="race-stats">
+      <div class="stat-box">
+        <span class="stat-label">Race Timer</span>
+        <strong id="timer-value" class="timer">60.0s</strong>
+      </div>
+      <div class="stat-box">
+        <span class="stat-label">Laps</span>
+        <strong id="laps-value">0</strong>
+      </div>
+      <div class="stat-box">
+        <span class="stat-label">Best Lap</span>
+        <strong id="best-lap-value">--</strong>
+      </div>
+    </section>
+
+    <section class="gauges-card">
+      <div class="gauge-row">
+        <div class="gauge-head">
+          <span>Wheel (Steering)</span>
+          <strong id="wheel-text">Wheel: 50%</strong>
+        </div>
+        <div class="wheel-track">
+          <div class="wheel-center-mark"></div>
+          <div id="wheel-marker" class="wheel-marker" style="left: 50%;"></div>
+        </div>
+        <div class="gauge-scale">
+          <span>0% Left</span>
+          <span>50% Straight</span>
+          <span>100% Right</span>
+        </div>
+      </div>
+
+      <div class="gauge-row">
+        <div class="gauge-head">
+          <span>Speed (Forward)</span>
+          <strong id="speed-text">Speed: 0%</strong>
+        </div>
+        <div class="speed-track">
+          <div id="speed-fill" class="speed-fill" style="width: 0%;"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="controls-row">
+      <button id="toggle-run-btn" class="btn btn-start" type="button">START RACE</button>
+      <button id="toggle-rec-btn" class="btn btn-rec active" type="button" aria-pressed="true">
+        <span class="rec-dot"></span>
+        <span id="rec-btn-label">REC ON</span>
+      </button>
+    </section>
+
+    <div id="recording-info" class="recording-info hidden"></div>
+
+    <details class="drawer" id="tuning-drawer">
+      <summary>🎚️ Live Tuning (Instant Update)</summary>
+      <div class="drawer-body">
+        <div id="sliders-container" class="sliders-grid"></div>
+        <label class="check-row">
+          <input type="checkbox" id="draw-debug-chk" />
+          <span>Show Debug ROI &amp; HSV Mask</span>
+        </label>
+        <button id="reset-cfg-btn" class="btn btn-secondary" type="button">Reset Defaults</button>
+      </div>
+    </details>
+
+    <details class="drawer" id="source-drawer">
+      <summary>📡 Video &amp; Car Source</summary>
+      <div class="drawer-body">
+        <label class="field-label">
+          Source Mode
+          <select id="source-kind">
+            <option value="sim">FPV Simulator</option>
+            <option value="video">Recorded Video</option>
+            <option value="car">Real WiFi RC Car</option>
+          </select>
+        </label>
+
+        <div id="sim-opts" class="source-subopts">
+          <label class="field-label">
+            Track Layout
+            <select id="track-select"></select>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="mirror-chk" />
+            <span>Mirror / Reverse Direction</span>
+          </label>
+        </div>
+
+        <div id="video-opts" class="source-subopts hidden">
+          <label class="field-label">
+            Video File
+            <select id="video-select"></select>
+          </label>
+        </div>
+
+        <div id="car-opts" class="source-subopts hidden">
+          <p class="hint">Connect this PC to the RC car WiFi (172.16.11.1) before switching.</p>
+        </div>
+
+        <button id="apply-source-btn" class="btn btn-secondary" type="button">Switch Source</button>
+      </div>
+    </details>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
