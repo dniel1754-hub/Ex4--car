@@ -9,7 +9,18 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from src.car_interface import FrameSource, SimSource, create_source
+from src.car_interface import (
+    CENTER_BYTE,
+    FrameSource,
+    RealCarConfig,
+    RealRCCarSource,
+    SimSource,
+    build_packet,
+    create_source,
+    speed_to_throttle_byte,
+    wheel_to_steering_byte,
+)
+import socket
 from src.config import SystemConfig
 from src.controller import ControlCommand, PIDController
 from src.perception import LaneDetector, PerceptionResult, draw_overlay
@@ -37,9 +48,17 @@ def _make_placeholder_frame(message: str = "NO VIDEO", w: int = 640, h: int = 36
 class RaceEngine:
     """Thread-safe real-time autonomous driving engine backing the Web UI."""
 
-    def __init__(self, config: SystemConfig, source: FrameSource) -> None:
+    def __init__(
+        self,
+        config: SystemConfig,
+        source: FrameSource,
+        car_config: Optional[RealCarConfig] = None,
+    ) -> None:
         self.config = config
         self.source = source
+        self.car_config = car_config if car_config is not None else RealCarConfig()
+        if isinstance(source, RealRCCarSource):
+            self.car_config = source.car_config
         self.detector = LaneDetector(config)
         self.controller = PIDController(config)
 
@@ -76,6 +95,8 @@ class RaceEngine:
             "best_lap": None,
             "last_lap": None,
             "departures": 0,
+            "active_line_mode": "white",
+            "source_cue": "none",
         }
 
     def start(self) -> None:
@@ -164,6 +185,11 @@ class RaceEngine:
     def switch_source(self, kind: str, **kwargs: Any) -> Dict[str, Any]:
         """Stop any active race and safely swap the active ``FrameSource``."""
         self.stop_race()
+        if kind == "car":
+            if "car_config" in kwargs and isinstance(kwargs["car_config"], dict):
+                with self._lock:
+                    self.car_config.update(**kwargs["car_config"])
+            kwargs["car_config"] = self.car_config
         # Wait briefly for loop thread to process swap cleanly in-thread.
         with self._lock:
             self._pending_switch = (kind, dict(kwargs))
@@ -174,6 +200,85 @@ class RaceEngine:
                     break
             time.sleep(0.01)
         return self.status()
+
+    def reset_source(self) -> Dict[str, Any]:
+        """Reset simulator position and detector/controller state (when stopped)."""
+        self.stop_race()
+        with self._lock:
+            self.detector.reset()
+            self.controller.reset()
+            self._race_finished = False
+            if isinstance(self.source, SimSource):
+                self.source.reset()
+                self._telemetry["laps"] = 0
+                self._telemetry["best_lap"] = None
+                self._telemetry["last_lap"] = None
+                self._telemetry["departures"] = 0
+        return self.status()
+
+    def get_car_config(self) -> Dict[str, Any]:
+        """Return current Real RC Car hardware & network calibration."""
+        with self._lock:
+            return self.car_config.to_dict()
+
+    def update_car_config(self, **kwargs: Any) -> Dict[str, Any]:
+        """Update Real RC Car network/calibration parameters live."""
+        with self._lock:
+            updated = self.car_config.update(**kwargs)
+            if isinstance(self.source, RealRCCarSource):
+                self.source.car_config = self.car_config
+            return updated
+
+    def bench_test_car(self, action: str) -> Dict[str, Any]:
+        """Run a short, safe bench test (left/right/center/forward/stop) while stopped."""
+        act = str(action).strip().lower()
+        actions = {
+            "left": (18.0, 0.0, 0.40),
+            "right": (82.0, 0.0, 0.40),
+            "center": (50.0, 0.0, 0.15),
+            "forward": (50.0, 35.0, 0.35),
+            "stop": (50.0, 0.0, 0.10),
+        }
+        if act not in actions:
+            raise ValueError(f"Invalid bench test action '{action}'. Choose from {sorted(actions)}.")
+
+        with self._lock:
+            if self._running:
+                raise RuntimeError("Stop the race before running a bench test.")
+            src = self.source
+            ccfg = self.car_config
+
+        wheel, speed, dur = actions[act]
+        if isinstance(src, RealRCCarSource):
+            if src._sock is not None:
+                src.send_bench_pulse(wheel, speed, duration_s=dur)
+                return {"ok": True, "action": act, "mode": "car", "wheel": wheel, "speed": speed}
+            # Allow UDP bench test even if RTSP video has not opened yet.
+            s_b = wheel_to_steering_byte(wheel, ccfg)
+            t_b = speed_to_throttle_byte(speed, ccfg)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                end = time.monotonic() + dur
+                while time.monotonic() < end:
+                    sock.sendto(build_packet(s_b, t_b), (ccfg.car_ip, ccfg.control_port))
+                    time.sleep(0.05)
+                stop_pkt = build_packet(CENTER_BYTE, ccfg.throttle_stop)
+                for _ in range(3):
+                    sock.sendto(stop_pkt, (ccfg.car_ip, ccfg.control_port))
+                    time.sleep(0.03)
+            finally:
+                sock.close()
+            return {"ok": True, "action": act, "mode": "car_udp_only", "wheel": wheel, "speed": speed}
+
+        if isinstance(src, SimSource):
+            with self._lock:
+                steps = 10 if act in ("left", "right", "forward") else 1
+                sim_spd = max(25.0, speed) if act in ("left", "right") else speed
+                for _ in range(steps):
+                    src.send_command(wheel, sim_spd)
+            return {"ok": True, "action": act, "mode": "sim", "wheel": wheel, "speed": speed}
+
+        return {"ok": False, "action": act, "mode": "video", "detail": "Bench test is available in Car or Simulator mode."}
 
     def get_jpeg(self) -> Tuple[int, bytes]:
         """Return ``(monotonic_frame_id, jpeg_bytes)`` for MJPEG/snapshot endpoints."""
@@ -206,6 +311,9 @@ class RaceEngine:
                 "fps": round(float(self._telemetry["fps"]), 1),
                 "latency_ms": round(float(self._telemetry["latency_ms"]), 2),
                 "source": self.source.name,
+                "source_kind": self.source.name.split(":", 1)[0] if ":" in self.source.name else "sim",
+                "active_line_mode": self._telemetry["active_line_mode"],
+                "source_cue": self._telemetry["source_cue"],
                 "laps": int(self._telemetry["laps"]),
                 "best_lap": self._telemetry["best_lap"],
                 "last_lap": self._telemetry["last_lap"],
@@ -388,6 +496,8 @@ class RaceEngine:
                         "best_lap": tel.get("best_lap"),
                         "last_lap": tel.get("last_lap"),
                         "departures": int(tel.get("departures", 0)),
+                        "active_line_mode": perception.active_line_mode,
+                        "source_cue": perception.source_cue,
                     }
                 )
 

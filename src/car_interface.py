@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -47,6 +47,34 @@ class RealCarConfig:
     heartbeat_hz: float = 20.0
     command_timeout_s: float = 0.50
     frame_size: Tuple[int, int] = (640, 360)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serializable snapshot of car hardware calibration."""
+        data = asdict(self)
+        data["frame_size"] = list(self.frame_size)
+        return data
+
+    def update(self, **kwargs: Any) -> Dict[str, Any]:
+        """Update hardware connection/calibration fields with safe clamping."""
+        if "car_ip" in kwargs and kwargs["car_ip"]:
+            self.car_ip = str(kwargs["car_ip"]).strip()
+        if "control_port" in kwargs and kwargs["control_port"] is not None:
+            self.control_port = max(1, min(65535, int(kwargs["control_port"])))
+        if "rtsp_url" in kwargs and kwargs["rtsp_url"]:
+            self.rtsp_url = str(kwargs["rtsp_url"]).strip()
+        if "steer_min" in kwargs and kwargs["steer_min"] is not None:
+            self.steer_min = _clamp_byte(int(kwargs["steer_min"]), 0x10, 0x7F)
+        if "steer_max" in kwargs and kwargs["steer_max"] is not None:
+            self.steer_max = _clamp_byte(int(kwargs["steer_max"]), 0x81, 0xF0)
+        if "throttle_stop" in kwargs and kwargs["throttle_stop"] is not None:
+            self.throttle_stop = _clamp_byte(int(kwargs["throttle_stop"]), 0x40, 0xC0)
+        if "throttle_max_forward" in kwargs and kwargs["throttle_max_forward"] is not None:
+            self.throttle_max_forward = _clamp_byte(int(kwargs["throttle_max_forward"]), 0x80, 0xFF)
+        if "invert_steering" in kwargs and kwargs["invert_steering"] is not None:
+            self.invert_steering = bool(kwargs["invert_steering"])
+        if "invert_throttle" in kwargs and kwargs["invert_throttle"] is not None:
+            self.invert_throttle = bool(kwargs["invert_throttle"])
+        return self.to_dict()
 
 
 def _clamp_byte(val: int, low: int = 0, high: int = 255) -> int:
@@ -319,6 +347,15 @@ class RealRCCarSource(FrameSource):
                 self._sock.sendto(build_packet(s_b, t_b), (cfg.car_ip, cfg.control_port))
             except OSError:
                 pass
+
+    def send_bench_pulse(self, wheel: float, speed: float, duration_s: float = 0.35) -> None:
+        """Send a brief, safe bench-test pulse and immediately return to stop + center."""
+        dur = max(0.05, min(0.8, float(duration_s)))
+        end = time.monotonic() + dur
+        while time.monotonic() < end and not self._stop_event.is_set():
+            self.send_command(wheel, speed)
+            time.sleep(0.05)
+        self.send_command(50.0, 0.0)
 
     def close(self) -> None:
         self._stop_event.set()

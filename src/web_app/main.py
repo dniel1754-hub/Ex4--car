@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -36,6 +36,11 @@ class SourceSwitchRequest(BaseModel):
     track: Optional[str] = "course_mat"
     mirror: bool = False
     path: Optional[str] = None
+    car_config: Optional[Dict[str, Any]] = None
+
+
+class CarBenchTestRequest(BaseModel):
+    action: str
 
 
 def _build_initial_source():
@@ -75,9 +80,20 @@ def create_app(config: Optional[SystemConfig] = None) -> FastAPI:
     )
     app_obj.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app_obj.middleware("http")
+    async def disable_browser_cache(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
     @app_obj.get("/")
     async def index() -> FileResponse:
-        return FileResponse(str(STATIC_DIR / "index.html"))
+        return FileResponse(
+            str(STATIC_DIR / "index.html"),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     @app_obj.get("/video.mjpg")
     async def video_mjpeg(
@@ -107,6 +123,11 @@ def create_app(config: Optional[SystemConfig] = None) -> FastAPI:
         return StreamingResponse(
             stream_frames(),
             media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app_obj.get("/api/snapshot.jpg")
@@ -173,7 +194,36 @@ def create_app(config: Optional[SystemConfig] = None) -> FastAPI:
             track=req.track or "course_mat",
             mirror=req.mirror,
             path=req.path,
+            car_config=req.car_config,
         )
+
+    @app_obj.post("/api/reset")
+    async def api_reset_source() -> Dict[str, Any]:
+        engine: RaceEngine = app_obj.state.engine
+        return engine.reset_source()
+
+    @app_obj.get("/api/car/config")
+    async def api_get_car_config() -> Dict[str, Any]:
+        engine: RaceEngine = app_obj.state.engine
+        return engine.get_car_config()
+
+    @app_obj.post("/api/car/config")
+    async def api_update_car_config(body: Dict[str, Any]) -> Dict[str, Any]:
+        engine: RaceEngine = app_obj.state.engine
+        try:
+            return engine.update_car_config(**body)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app_obj.post("/api/car/test")
+    async def api_car_bench_test(req: CarBenchTestRequest) -> Dict[str, Any]:
+        engine: RaceEngine = app_obj.state.engine
+        try:
+            return engine.bench_test_car(req.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return app_obj
 

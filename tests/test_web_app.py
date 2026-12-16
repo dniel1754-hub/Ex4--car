@@ -11,6 +11,7 @@ os.environ["RC_SOURCE"] = "sim"
 os.environ["RC_TRACK"] = "oval"
 
 from src.config import SystemConfig
+from src.simulator import TRACK_PRESETS
 from src.web_app.main import create_app
 
 
@@ -65,4 +66,30 @@ def test_web_app_endpoints_and_mjpeg_stream(tmp_path: Path) -> None:
 
         r_tracks = client.get("/api/tracks")
         assert r_tracks.status_code == 200
-        assert set(r_tracks.json()["tracks"]) == {"course_mat", "oval", "wavy"}
+        assert set(r_tracks.json()["tracks"]) == set(TRACK_PRESETS)
+        assert "pink_board" in r_tracks.json()["tracks"]
+        assert "white_board" in r_tracks.json()["tracks"]
+
+        # Live line_mode switching and reset endpoint
+        r_mode = client.post("/api/config", json={"line_mode": "dark"})
+        assert r_mode.status_code == 200
+        assert r_mode.json()["line_mode"] == "dark"
+        assert client.post("/api/config", json={"line_mode": "auto"}).status_code == 200
+
+        r_reset = client.post("/api/reset")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["laps"] == 0
+
+        # Real RC Car calibration & safe bench-test endpoints
+        r_car_get = client.get("/api/car/config")
+        assert r_car_get.status_code == 200
+        assert r_car_get.json()["car_ip"] == "172.16.11.1"
+
+        r_car_upd = client.post("/api/car/config", json={"invert_steering": True, "throttle_max_forward": 155})
+        assert r_car_upd.status_code == 200
+        assert r_car_upd.json()["invert_steering"] is True
+        assert r_car_upd.json()["throttle_max_forward"] == 155
+
+        r_bench = client.post("/api/car/test", json={"action": "left"})
+        assert r_bench.status_code == 200
+        assert r_bench.json()["ok"] is True

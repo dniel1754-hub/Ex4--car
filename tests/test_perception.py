@@ -119,3 +119,15 @@ def test_simulator_start_frame_detected_centered() -> None:
     res = det.process(frame)
     assert res.detected is True
     assert abs(res.error) < 0.15
+
+
+def test_bright_pink_and_white_boards_auto_dark_line_detection() -> None:
+    for track_name in ("pink_board", "white_board"):
+        sim = FPVSimulator(track_name)
+        frame = sim.render()
+        det = LaneDetector(SystemConfig(line_mode="auto"))
+        res = det.process(frame)
+        assert res.detected is True, f"Failed to detect center line on {track_name}"
+        assert res.active_line_mode == "dark", f"Auto mode should pick dark line on {track_name}"
+        assert abs(res.error) < 0.15, f"Centered error too large on {track_name}: {res.error}"
+        assert res.processing_ms < 33.0

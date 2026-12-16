@@ -60,3 +60,13 @@ def test_simulator_render_shape_and_closed_loop_oval() -> None:
     assert stats["departures"] == 0
     assert stats["respawns"] == 0
     assert stats["meets_nfr01"] is True
+
+
+@pytest.mark.parametrize("track_name", ["pink_board", "white_board"])
+def test_closed_loop_pink_and_white_boards(track_name: str) -> None:
+    stats = run_closed_loop(track=track_name, duration_s=25.0, record=False)
+    assert stats["laps"] >= 1
+    assert stats["departures"] == 0
+    assert stats["respawns"] == 0
+    assert stats["failsafe_frames"] == 0
+    assert stats["meets_nfr01"] is True

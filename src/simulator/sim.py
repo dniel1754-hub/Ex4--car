@@ -20,9 +20,10 @@ class SimConfig:
     width: int = 640
     height: int = 360
     fps: float = 30.0
-    hfov_deg: float = 90.0
-    cam_height_m: float = 0.065
-    cam_pitch_deg: float = 4.0
+    hfov_deg: float = 108.0
+    cam_height_m: float = 0.048
+    cam_pitch_deg: float = -1.5
+    lens_distortion: float = 0.10
     wheelbase_m: float = 0.10
     max_steer_deg: float = 30.0
     max_speed_mps: float = 1.2
@@ -71,6 +72,7 @@ class FPVSimulator:
             hfov_deg=self.config.hfov_deg,
             cam_height_m=self.config.cam_height_m,
             pitch_deg=self.config.cam_pitch_deg,
+            lens_distortion=self.config.lens_distortion,
             noise_sigma=self.config.noise_sigma,
             seed=self.config.seed,
         )

@@ -9,6 +9,7 @@ Covers SRS requirements:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -41,7 +42,8 @@ class PerceptionResult:
     poly_coeffs: Optional[Tuple[float, float, float]] = None  # x = a*yn^2 + b*yn + c
     curvature: float = 0.0
     lost_frames: int = 0
-    source_cue: str = "none"  # "white_center" | "curb_midpoint" | "memory" | "none"
+    source_cue: str = "none"  # "white_center" | "curb_midpoint" | "dark_center" | "border_midpoint" | "memory" | "none"
+    active_line_mode: str = "white"  # Resolved mode: "white" | "dark"
     confidence: float = 0.0
     roi_bounds: Tuple[int, int] = (0, 0)  # (roi_top, roi_bottom)
     processing_ms: float = 0.0
@@ -150,24 +152,34 @@ class LaneDetector:
         blurred = cv2.GaussianBlur(roi, (3, 3), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
-        white_mask = self._build_white_mask(hsv, cfg)
-        red_mask: Optional[np.ndarray] = None
-        if cfg.exclude_red_curbs or cfg.use_curb_fallback:
-            red_mask = self._build_red_mask(hsv, cfg)
+        active_mode = self._resolve_line_mode(hsv, roi_h, w, cfg)
+        if active_mode == "dark":
+            dark_mask = self._build_dark_mask(hsv, roi_h, w, cfg)
+            dash_mask, border_mask = self._split_dark_dashes_and_borders(dark_mask, roi_h, w)
+            slice_pts, source_cue = self._extract_dark_lane_centroids(
+                dash_mask, border_mask, roi_top, roi_h, w, cfg
+            )
+            debug_vis_mask = dash_mask
+        else:
+            white_mask = self._build_white_mask(hsv, cfg)
+            red_mask: Optional[np.ndarray] = None
+            if cfg.exclude_red_curbs or cfg.use_curb_fallback:
+                red_mask = self._build_red_mask(hsv, cfg)
 
-        if cfg.exclude_red_curbs and red_mask is not None:
-            white_mask = self._suppress_curb_white(white_mask, red_mask, w, cfg)
+            if cfg.exclude_red_curbs and red_mask is not None:
+                white_mask = self._suppress_curb_white(white_mask, red_mask, w, cfg)
 
-        # Extract candidate centroids bottom-to-top from horizontal slices.
-        slice_pts = self._extract_white_centroids(white_mask, roi_top, roi_h, w, cfg)
-        source_cue = "white_center"
+            # Extract candidate centroids bottom-to-top from horizontal slices.
+            slice_pts = self._extract_white_centroids(white_mask, roi_top, roi_h, w, cfg)
+            source_cue = "white_center"
 
-        # Optional fallback: infer track center from left + right red curb edges.
-        if len(slice_pts) < 2 and cfg.use_curb_fallback and red_mask is not None:
-            curb_pts = self._extract_curb_midpoints(red_mask, roi_top, roi_h, w, cfg)
-            if len(curb_pts) > len(slice_pts):
-                slice_pts = curb_pts
-                source_cue = "curb_midpoint"
+            # Optional fallback: infer track center from left + right red curb edges.
+            if len(slice_pts) < 2 and cfg.use_curb_fallback and red_mask is not None:
+                curb_pts = self._extract_curb_midpoints(red_mask, roi_top, roi_h, w, cfg)
+                if len(curb_pts) > len(slice_pts):
+                    slice_pts = curb_pts
+                    source_cue = "curb_midpoint"
+            debug_vis_mask = white_mask
 
         # Fit polynomial and update EMA / memory state.
         raw_coeffs = self._fit_polynomial(slice_pts, roi_top, roi_h, cfg)
@@ -246,11 +258,218 @@ class LaneDetector:
             curvature=curvature,
             lost_frames=self.lost_frames,
             source_cue=source_cue,
+            active_line_mode=active_mode,
             confidence=confidence,
             roi_bounds=(roi_top, roi_bottom),
             processing_ms=0.0,
-            debug_mask=white_mask if cfg.draw_debug else None,
+            debug_mask=debug_vis_mask if cfg.draw_debug else None,
         )
+
+    @staticmethod
+    def _resolve_line_mode(hsv: np.ndarray, roi_h: int, frame_w: int, cfg: SystemConfig) -> str:
+        """Choose 'white' (dark asphalt mat) or 'dark' (bright pink/white board)."""
+        mode = cfg.line_mode
+        if mode in ("white", "dark"):
+            return mode
+        # Sample lower-center road patch (subsampled by 2 for <0.05 ms cost).
+        y0 = roi_h // 3
+        x0 = frame_w // 5
+        x1 = (4 * frame_w) // 5
+        v_patch = hsv[y0::2, x0:x1:2, 2]
+        if v_patch.size == 0:
+            return "white"
+        road_v = float(np.median(v_patch))
+        return "dark" if road_v >= cfg.auto_bright_road_v else "white"
+
+    @staticmethod
+    def _build_dark_mask(hsv: np.ndarray, roi_h: int, frame_w: int, cfg: SystemConfig) -> np.ndarray:
+        """Extract narrow dark marker strokes on bright boards via separable Black-Hat.
+
+        Black-Hat (closing - original) responds strongly to thin dark lines flanked
+        by a bright pink/white board, while naturally yielding ~0 on wide dark floor
+        tiles outside the board and on smooth classroom shadows.
+        """
+        v_chan = hsv[:, :, 2]
+        kw = max(21, int(round(frame_w * 0.075)) | 1)
+        kh = max(9, int(round(roi_h * 0.11)) | 1)
+        k_horiz = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 1))
+        k_vert = cv2.getStructuringElement(cv2.MORPH_RECT, (1, kh))
+        bh_h = cv2.morphologyEx(v_chan, cv2.MORPH_BLACKHAT, k_horiz, borderType=cv2.BORDER_REPLICATE)
+        bh_v = cv2.morphologyEx(v_chan, cv2.MORPH_BLACKHAT, k_vert, borderType=cv2.BORDER_REPLICATE)
+        bh = cv2.max(bh_h, bh_v)
+        mask = ((bh >= cfg.dark_contrast_min) & (v_chan <= cfg.dark_v_max)).astype(np.uint8) * 255
+        return mask
+
+    @staticmethod
+    def _split_dark_dashes_and_borders(
+        dark_mask: np.ndarray, roi_h: int, frame_w: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Separate short isolated center dashes from long continuous solid border lines."""
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(dark_mask, connectivity=8)
+        if num_labels <= 1:
+            empty = np.zeros_like(dark_mask)
+            return empty, empty
+
+        roi_area = float(max(1, roi_h * frame_w))
+        dash_lut = np.zeros(num_labels, dtype=np.uint8)
+        border_lut = np.zeros(num_labels, dtype=np.uint8)
+
+        for lbl in range(1, num_labels):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area < 10 or area > 0.14 * roi_area:
+                continue
+            x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+            y0 = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh_box = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            diag = math.hypot(bw, bh_box)
+
+            # Reject wide dark floor strips grazing the horizon edge of the ROI.
+            if y0 <= 2 and bw >= 0.14 * frame_w and bh_box <= 0.18 * roi_h:
+                continue
+
+            touches_lr = (x0 <= 3) or (x0 + bw >= frame_w - 3)
+            touches_top = y0 <= 3
+            touches_tb = touches_top or (y0 + bh_box >= roi_h - 3)
+
+            # Solid borders span the majority of ROI height/width, start from the horizon
+            # edge, or clip the side edges — never a close-up bottom center dash.
+            is_border = (
+                bh_box >= 0.55 * roi_h
+                or (touches_top and bh_box >= 0.30 * roi_h)
+                or bw >= 0.32 * frame_w
+                or (touches_lr and touches_tb)
+                or (touches_lr and diag >= 0.12 * frame_w)
+            )
+            if is_border:
+                border_lut[lbl] = 255
+            else:
+                dash_lut[lbl] = 255
+
+        return dash_lut[labels], border_lut[labels]
+
+    def _extract_dark_lane_centroids(
+        self,
+        dash_mask: np.ndarray,
+        border_mask: np.ndarray,
+        roi_top: int,
+        roi_h: int,
+        frame_w: int,
+        cfg: SystemConfig,
+    ) -> Tuple[List[Tuple[int, int]], str]:
+        """Track black center dashes between solid black lane borders bottom-to-top."""
+        n = cfg.num_slices
+        slice_h = roi_h / float(n)
+        min_run_w = max(2, cfg.min_run_width_px - 1)
+        max_run_w = max(min_run_w + 2, int(round(frame_w * cfg.max_run_width_ratio)))
+        min_px = max(5, cfg.min_slice_pixels - 4)
+        margin_x = frame_w * cfg.edge_margin_ratio
+        base_jump = frame_w * cfg.max_slice_jump_ratio
+
+        selected: List[Tuple[int, int]] = []
+        last_slice_idx: Optional[int] = None
+        dash_hits = 0
+        border_hits = 0
+
+        for i in range(n):
+            y1 = int(round(roi_h - i * slice_h))
+            y0 = int(round(roi_h - (i + 1) * slice_h))
+            y0 = max(0, min(y1 - 1, y0))
+            band_dash = dash_mask[y0:y1, :]
+            band_border = border_mask[y0:y1, :]
+            if band_dash.size == 0:
+                continue
+
+            band_h = y1 - y0
+            y_mid_roi = 0.5 * (y0 + y1)
+            y_mid_full = int(round(roi_top + y_mid_roi))
+            y_norm = y_mid_roi / float(roi_h)
+            col_thresh = max(1, min(2, band_h // 5))
+
+            dash_cols = np.count_nonzero(band_dash, axis=0)
+            dash_runs = self._find_horizontal_runs(
+                dash_cols >= col_thresh, dash_cols, min_run_w, max_run_w, min_px
+            )
+
+            border_cols = np.count_nonzero(band_border, axis=0)
+            border_runs = self._find_horizontal_runs(
+                border_cols >= col_thresh, border_cols, min_run_w, max_run_w, min_px
+            )
+
+            prev_x = self._predict_prev_x(y_norm)
+            if not selected:
+                expected_x = prev_x if prev_x is not None else frame_w * 0.5
+                limit = frame_w * (0.32 if prev_x is not None else 0.42)
+            else:
+                assert last_slice_idx is not None
+                gap = i - last_slice_idx
+                if len(selected) >= 2:
+                    dx = selected[-1][0] - selected[-2][0]
+                    dy = max(1.0, float(selected[-2][1] - selected[-1][1]))
+                    step_y = float(selected[-1][1] - y_mid_full)
+                    slope_step = np.clip((dx / dy) * step_y * 0.75, -base_jump, base_jump)
+                    expected_x = selected[-1][0] + float(slope_step)
+                else:
+                    expected_x = float(selected[-1][0])
+                if prev_x is not None:
+                    expected_x = 0.70 * expected_x + 0.30 * prev_x
+                limit = min(frame_w * 0.45, base_jump * (1.0 + 0.55 * (gap - 1)))
+
+            # Identify enclosing left/right solid lane borders around expected_x.
+            border_xs = sorted(b[0] for b in border_runs)
+            left_borders = [bx for bx in border_xs if bx < expected_x - 10.0]
+            right_borders = [bx for bx in border_xs if bx > expected_x + 10.0]
+            left_b = left_borders[-1] if left_borders else None
+            right_b = right_borders[0] if right_borders else None
+            if left_b is not None and right_b is not None:
+                span = right_b - left_b
+                if span < frame_w * 0.12 or span > frame_w * 0.98:
+                    left_b, right_b = None, None
+
+            # Keep only dashes strictly inside the enclosing solid borders (blocks marks outside lane).
+            pad_b = frame_w * 0.025
+            inside_dashes = [
+                d
+                for d in dash_runs
+                if (left_b is None or d[0] > left_b + pad_b)
+                and (right_b is None or d[0] < right_b - pad_b)
+            ]
+
+            picked_x: Optional[float] = None
+            picked_from_dash = False
+
+            if inside_dashes:
+                if not selected:
+                    filtered = [
+                        c
+                        for c in inside_dashes
+                        if (margin_x <= c[0] <= frame_w - margin_x)
+                        or (prev_x is not None and abs(c[0] - prev_x) < frame_w * 0.14)
+                    ]
+                    pool = filtered if filtered else inside_dashes
+                else:
+                    pool = inside_dashes
+                best = min(pool, key=lambda c: abs(c[0] - expected_x))
+                if abs(best[0] - expected_x) <= limit:
+                    picked_x = best[0]
+                    picked_from_dash = True
+
+            # Dash-gap fallback: midpoint between left and right solid borders.
+            if picked_x is None and left_b is not None and right_b is not None:
+                mid = 0.5 * (left_b + right_b)
+                if abs(mid - expected_x) <= limit:
+                    picked_x = mid
+
+            if picked_x is not None:
+                selected.append((int(round(picked_x)), y_mid_full))
+                last_slice_idx = i
+                if picked_from_dash:
+                    dash_hits += 1
+                else:
+                    border_hits += 1
+
+        cue = "dark_center" if dash_hits > 0 else ("border_midpoint" if border_hits > 0 else "none")
+        return selected, cue
 
     def _build_white_mask(self, hsv: np.ndarray, cfg: SystemConfig) -> np.ndarray:
         """Threshold bright low-saturation white lane markings."""

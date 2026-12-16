@@ -212,6 +212,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--roi-top", type=float, default=None, help="Top of ROI as fraction of height (e.g. 0.52)")
     p.add_argument("--white-v-min", type=int, default=None, help="HSV minimum brightness for white line (0-255)")
     p.add_argument("--white-s-max", type=int, default=None, help="HSV maximum saturation for white line (0-255)")
+    p.add_argument("--line-mode", choices=["auto", "white", "dark"], default=None, help="Center-line color mode")
+    p.add_argument("--dark-v-max", type=int, default=None, help="Max brightness V for black lines on bright boards")
     p.add_argument("--ema-alpha", type=float, default=None, help="EMA smoothing factor alpha (0.05-1.0)")
     p.add_argument("--lookahead", type=float, default=None, help="Lookahead ratio inside ROI (0.05-0.95)")
     p.add_argument("--kp", type=float, default=None, help="PID proportional gain Kp")
@@ -260,6 +262,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "roi_top_ratio": args.roi_top,
         "white_v_min": args.white_v_min,
         "white_s_max": args.white_s_max,
+        "line_mode": args.line_mode,
+        "dark_v_max": args.dark_v_max,
         "ema_alpha": args.ema_alpha,
         "lookahead_ratio": args.lookahead,
         "kp": args.kp,

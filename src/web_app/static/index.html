@@ -3,139 +3,279 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>The Amazing Race — FPV RC Control</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <title>The Amazing Race — Autonomous FPV RC Control</title>
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
-  <div class="app">
+  <div class="shell">
+    <!-- Top Header -->
     <header class="topbar">
       <div class="brand">
-        <span class="logo">🏎️</span>
-        <div>
-          <h1>Amazing Race</h1>
-          <small id="source-label">sim:course_mat</small>
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="4" y="8" width="20" height="12" rx="5" stroke="currentColor" stroke-width="2.2"/>
+            <circle cx="9" cy="21" r="2.6" fill="currentColor"/>
+            <circle cx="19" cy="21" r="2.6" fill="currentColor"/>
+            <path d="M9 8l2-3h6l2 3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>The Amazing Race</h1>
+          <div class="brand-sub">
+            <span id="source-label" class="sub-chip">sim:course_mat</span>
+            <span id="vision-mode-chip" class="sub-chip sub-chip-vision">Vision: White Line</span>
+          </div>
         </div>
       </div>
-      <span id="status-pill" class="pill pill-stopped">STOPPED</span>
+
+      <div class="topbar-right">
+        <span id="rec-live-chip" class="rec-live-chip hidden">
+          <span class="pulse-dot"></span> REC
+        </span>
+        <span id="status-pill" class="pill pill-stopped">STOPPED</span>
+      </div>
     </header>
 
-    <div id="failsafe-banner" class="failsafe-banner hidden">
-      ⚠️ FAILSAFE ACTIVE — <span id="failsafe-reason">EMERGENCY STOP</span>
+    <!-- Critical Alerts -->
+    <div id="failsafe-banner" class="alert alert-failsafe hidden" role="alert">
+      <strong>FAILSAFE ACTIVE</strong> — <span id="failsafe-reason">EMERGENCY STOP (Speed 0%, Wheel 50%)</span>
     </div>
+    <div id="error-banner" class="alert alert-error hidden" role="alert"></div>
 
-    <div id="error-banner" class="error-banner hidden"></div>
+    <!-- Main Cockpit Layout (2 Columns on Desktop, Stacked on Phone) -->
+    <main class="cockpit">
+      <!-- LEFT: Live FPV Stream & Quick Source / Track Controls -->
+      <div class="col-stage">
+        <section class="card video-card">
+          <div class="video-wrap">
+            <img id="stream-img" alt="Live FPV Overlay Stream" />
+            <div class="video-hud-bottom">
+              <div class="hud-pills">
+                <span id="fps-badge" class="hud-pill">0 FPS</span>
+                <span id="latency-badge" class="hud-pill">0.0 ms</span>
+                <span id="cue-badge" class="hud-pill hud-pill-muted">cue: --</span>
+              </div>
+              <button id="quick-debug-btn" class="hud-btn" type="button" title="Toggle Debug ROI & Mask">
+                Debug: OFF
+              </button>
+            </div>
+          </div>
+        </section>
 
-    <section class="video-card">
-      <img id="stream-img" src="/video.mjpg" alt="Live FPV Overlay Stream" />
-      <div class="stream-meta">
-        <span id="fps-badge">0 FPS</span>
-        <span id="latency-badge">0.0 ms</span>
+        <!-- Mode & Track Switcher Card -->
+        <section class="card source-card">
+          <div class="mode-tabs" role="tablist" aria-label="Driving Source">
+            <button class="mode-tab active" data-kind="sim" type="button" role="tab">
+              Simulator
+            </button>
+            <button class="mode-tab" data-kind="video" type="button" role="tab">
+              Recorded Video
+            </button>
+            <button class="mode-tab" data-kind="car" type="button" role="tab">
+              Real RC Car
+            </button>
+          </div>
+
+          <!-- Simulator Sub-Panel -->
+          <div id="panel-sim" class="mode-panel">
+            <div class="panel-head-row">
+              <span class="panel-title">Select Track (1-Tap Switch)</span>
+              <label class="toggle-chip">
+                <input type="checkbox" id="mirror-chk" />
+                <span>Mirror Direction</span>
+              </label>
+            </div>
+            <div id="track-chips" class="track-chips"></div>
+          </div>
+
+          <!-- Recorded Video Sub-Panel -->
+          <div id="panel-video" class="mode-panel hidden">
+            <div class="panel-head-row">
+              <span class="panel-title">Replay FPV Course Video</span>
+            </div>
+            <div class="inline-row">
+              <select id="video-select" class="select-input"></select>
+              <button id="load-video-btn" class="btn btn-secondary btn-compact" type="button">Load Video</button>
+            </div>
+          </div>
+
+          <!-- Real RC Car Sub-Panel -->
+          <div id="panel-car" class="mode-panel hidden">
+            <div class="car-steps">
+              <span><strong>1.</strong> Join RC Car WiFi (<code>172.16.11.1</code>)</span>
+              <span><strong>2.</strong> Tap <em>Connect Stream</em></span>
+              <span><strong>3.</strong> Lift wheels &amp; verify with Bench Test</span>
+            </div>
+
+            <div class="inline-row">
+              <button id="connect-car-btn" class="btn btn-primary" type="button">Connect to Real RC Car</button>
+            </div>
+
+            <div class="bench-box">
+              <div class="bench-head">
+                <span class="panel-title">Safe Bench Test (Wheels Lifted)</span>
+                <span id="bench-feedback" class="bench-feedback">Ready</span>
+              </div>
+              <div class="bench-grid">
+                <button class="btn btn-ghost bench-btn" data-action="left" type="button">&#8592; Left</button>
+                <button class="btn btn-ghost bench-btn" data-action="center" type="button">&#9679; Center</button>
+                <button class="btn btn-ghost bench-btn" data-action="right" type="button">Right &#8594;</button>
+                <button class="btn btn-ghost bench-btn" data-action="forward" type="button">&#9650; Pulse Motor</button>
+                <button class="btn btn-danger-soft bench-btn" data-action="stop" type="button">&#9632; Stop</button>
+              </div>
+            </div>
+
+            <details class="sub-drawer">
+              <summary>Car Network &amp; Hardware Calibration</summary>
+              <div class="car-cfg-grid">
+                <label class="field">
+                  <span>Car IP</span>
+                  <input type="text" id="car-ip" value="172.16.11.1" />
+                </label>
+                <label class="field">
+                  <span>UDP Port</span>
+                  <input type="number" id="car-port" value="23458" min="1" max="65535" />
+                </label>
+                <label class="field field-wide">
+                  <span>RTSP Video URL</span>
+                  <input type="text" id="car-rtsp" value="rtsp://172.16.11.1/live/ch00_1" />
+                </label>
+                <label class="field field-wide">
+                  <span>Max Forward Throttle Byte (<strong id="car-max-thr-val">160</strong> / 0xA0)</span>
+                  <input type="range" id="car-max-thr" min="132" max="220" step="1" value="160" />
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="car-inv-steer" />
+                  <span>Invert Steering (if Left/Right swapped)</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="car-inv-thr" />
+                  <span>Invert Throttle (if Forward goes backward)</span>
+                </label>
+                <button id="save-car-cfg-btn" class="btn btn-secondary field-wide" type="button">
+                  Save Hardware Calibration
+                </button>
+              </div>
+            </details>
+          </div>
+        </section>
       </div>
-    </section>
 
-    <section class="race-stats">
-      <div class="stat-box">
-        <span class="stat-label">Race Timer</span>
-        <strong id="timer-value" class="timer">60.0s</strong>
+      <!-- RIGHT: Hero Controls, Telemetry, Gauges & Live Tuning -->
+      <div class="col-controls">
+        <!-- Primary Race Action Card -->
+        <section class="card action-card">
+          <div class="hero-actions">
+            <button id="toggle-run-btn" class="btn btn-start" type="button">START RACE</button>
+          </div>
+          <div class="secondary-actions">
+            <button id="toggle-rec-btn" class="btn btn-rec active" type="button" aria-pressed="true">
+              <span class="rec-dot"></span>
+              <span id="rec-btn-label">REC ON</span>
+            </button>
+            <button id="reset-sim-btn" class="btn btn-ghost" type="button">Reset Car</button>
+          </div>
+          <div id="recording-info" class="recording-info hidden"></div>
+        </section>
+
+        <!-- 4-Box Telemetry Strip -->
+        <section class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Timer</span>
+            <strong id="timer-value" class="val-cyan">60.0s</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Laps</span>
+            <strong id="laps-value">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Best Lap</span>
+            <strong id="best-lap-value">--</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Departures</span>
+            <strong id="departures-value" class="val-green">0</strong>
+          </div>
+        </section>
+
+        <!-- Visual Steering Wheel + Speed Gauges -->
+        <section class="card gauges-card">
+          <div class="wheel-visual-row">
+            <div class="wheel-dial" aria-hidden="true">
+              <svg id="wheel-svg" viewBox="0 0 64 64" width="54" height="54">
+                <circle cx="32" cy="32" r="26" fill="none" stroke="#334155" stroke-width="6"/>
+                <path d="M22 9 A25 25 0 0 1 42 9" fill="none" stroke="#facc15" stroke-width="6" stroke-linecap="round"/>
+                <line x1="10" y1="32" x2="54" y2="32" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
+                <line x1="32" y1="32" x2="32" y2="54" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
+                <circle cx="32" cy="32" r="6" fill="#facc15"/>
+              </svg>
+            </div>
+            <div class="wheel-bar-wrap">
+              <div class="gauge-head">
+                <span>Steering (Wheel)</span>
+                <strong id="wheel-text">Wheel: 50%</strong>
+              </div>
+              <div class="wheel-track">
+                <div class="wheel-center-mark"></div>
+                <div id="wheel-marker" class="wheel-marker" style="left: 50%;"></div>
+              </div>
+              <div class="gauge-scale">
+                <span>0% Left</span>
+                <span>50% Straight</span>
+                <span>100% Right</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="gauge-row">
+            <div class="gauge-head">
+              <span>Forward Speed</span>
+              <strong id="speed-text">Speed: 0%</strong>
+            </div>
+            <div class="speed-track">
+              <div id="speed-fill" class="speed-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live Tuning Card (Collapsible on mobile, clean sub-tabs) -->
+        <details class="card drawer" id="tuning-drawer" open>
+          <summary>Live Tuning <span class="summary-hint">Applies instantly</span></summary>
+          <div class="drawer-body">
+            <!-- Track Line Color Selector -->
+            <div class="line-mode-box">
+              <span class="field-caption">Track Surface / Line Detection</span>
+              <div class="segmented" id="line-mode-seg">
+                <button type="button" class="seg-btn active" data-mode="auto">Auto</button>
+                <button type="button" class="seg-btn" data-mode="white">White Line</button>
+                <button type="button" class="seg-btn" data-mode="dark">Black Line</button>
+              </div>
+            </div>
+
+            <!-- Tuning Group Tabs -->
+            <div class="tuning-tabs">
+              <button type="button" class="tune-tab active" data-group="drive">Drive &amp; PID</button>
+              <button type="button" class="tune-tab" data-group="vision">Vision &amp; ROI</button>
+            </div>
+
+            <div id="sliders-drive" class="sliders-grid"></div>
+            <div id="sliders-vision" class="sliders-grid hidden"></div>
+
+            <label class="check-row">
+              <input type="checkbox" id="draw-debug-chk" />
+              <span>Show Debug ROI Line, Centroids &amp; Mask</span>
+            </label>
+            <button id="reset-cfg-btn" class="btn btn-secondary" type="button">Reset Default Tuning</button>
+          </div>
+        </details>
       </div>
-      <div class="stat-box">
-        <span class="stat-label">Laps</span>
-        <strong id="laps-value">0</strong>
-      </div>
-      <div class="stat-box">
-        <span class="stat-label">Best Lap</span>
-        <strong id="best-lap-value">--</strong>
-      </div>
-    </section>
+    </main>
 
-    <section class="gauges-card">
-      <div class="gauge-row">
-        <div class="gauge-head">
-          <span>Wheel (Steering)</span>
-          <strong id="wheel-text">Wheel: 50%</strong>
-        </div>
-        <div class="wheel-track">
-          <div class="wheel-center-mark"></div>
-          <div id="wheel-marker" class="wheel-marker" style="left: 50%;"></div>
-        </div>
-        <div class="gauge-scale">
-          <span>0% Left</span>
-          <span>50% Straight</span>
-          <span>100% Right</span>
-        </div>
-      </div>
-
-      <div class="gauge-row">
-        <div class="gauge-head">
-          <span>Speed (Forward)</span>
-          <strong id="speed-text">Speed: 0%</strong>
-        </div>
-        <div class="speed-track">
-          <div id="speed-fill" class="speed-fill" style="width: 0%;"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="controls-row">
-      <button id="toggle-run-btn" class="btn btn-start" type="button">START RACE</button>
-      <button id="toggle-rec-btn" class="btn btn-rec active" type="button" aria-pressed="true">
-        <span class="rec-dot"></span>
-        <span id="rec-btn-label">REC ON</span>
-      </button>
-    </section>
-
-    <div id="recording-info" class="recording-info hidden"></div>
-
-    <details class="drawer" id="tuning-drawer">
-      <summary>🎚️ Live Tuning (Instant Update)</summary>
-      <div class="drawer-body">
-        <div id="sliders-container" class="sliders-grid"></div>
-        <label class="check-row">
-          <input type="checkbox" id="draw-debug-chk" />
-          <span>Show Debug ROI &amp; HSV Mask</span>
-        </label>
-        <button id="reset-cfg-btn" class="btn btn-secondary" type="button">Reset Defaults</button>
-      </div>
-    </details>
-
-    <details class="drawer" id="source-drawer">
-      <summary>📡 Video &amp; Car Source</summary>
-      <div class="drawer-body">
-        <label class="field-label">
-          Source Mode
-          <select id="source-kind">
-            <option value="sim">FPV Simulator</option>
-            <option value="video">Recorded Video</option>
-            <option value="car">Real WiFi RC Car</option>
-          </select>
-        </label>
-
-        <div id="sim-opts" class="source-subopts">
-          <label class="field-label">
-            Track Layout
-            <select id="track-select"></select>
-          </label>
-          <label class="check-row">
-            <input type="checkbox" id="mirror-chk" />
-            <span>Mirror / Reverse Direction</span>
-          </label>
-        </div>
-
-        <div id="video-opts" class="source-subopts hidden">
-          <label class="field-label">
-            Video File
-            <select id="video-select"></select>
-          </label>
-        </div>
-
-        <div id="car-opts" class="source-subopts hidden">
-          <p class="hint">Connect this PC to the RC car WiFi (172.16.11.1) before switching.</p>
-        </div>
-
-        <button id="apply-source-btn" class="btn btn-secondary" type="button">Switch Source</button>
-      </div>
-    </details>
+    <footer class="footer-note">
+      Tip: Press <kbd>Space</kbd> on desktop to Start / Emergency Stop · Saves synchronized
+      <code>original.mp4</code>, <code>overlay.mp4</code> &amp; <code>commands.csv</code>
+    </footer>
   </div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

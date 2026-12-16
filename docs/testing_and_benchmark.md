@@ -22,16 +22,18 @@ When moving to a new room or lighting setup (e.g., fluorescent classroom lights 
 4. If the camera is mounted off-center or the car should hug one side of the centerline, adjust **`target_offset`** (`[-0.8, +0.8]`).
 
 ### 1.3 Sim-to-Real Camera & Dynamics Alignment
-The custom simulator (`src/simulator/camera.py` & `car_model.py`) exposes `cam_height_m` (`0.065 m`), `cam_pitch_deg` (`4.0°`), `hfov_deg` (`90.0°`), `steer_tau_s` (`0.08 s`), `speed_tau_s` (`0.25 s`), and `latency_frames` (`1`). These were calibrated against the real roof-mounted FPV car's frame geometry (horizon near mid-frame) so PID gains tuned in simulation transfer closely to the physical car.
+The custom simulator (`src/simulator/camera.py` & `car_model.py`) models the physical mini RC car's wide-angle roof camera (`hfov_deg = 108.0°`, `cam_height_m = 0.048 m`, `cam_pitch_deg = -1.5°`, gentle barrel lens distortion `0.10`, placing the horizon at `y ≈ 53%`) together with realistic actuator dynamics (`steer_tau_s = 0.08 s`, `speed_tau_s = 0.25 s`, `latency_frames = 1`). This aligns closely with real classroom FPV footage (`videos/2026110811251900.mp4`) so PID gains tuned in simulation transfer reliably to the physical car.
 
-### 1.4 Physical RC Car Bench Calibration (Wheels Off Ground)
+### 1.4 Physical RC Car Bench Calibration (Wheels Off Ground — Directly in the Web App)
 Before placing the car on the track:
 1. Lift the car so its wheels spin freely.
-2. Connect the PC to the car's WiFi network (`172.16.11.1`) and verify the RTSP stream (`rtsp://172.16.11.1/live/ch00_1`) in VLC.
-3. Verify `RealCarConfig` (`src/car_interface.py`):
-   - Confirm `Wheel > 50%` turns the front wheels **right** (toggle `invert_steering=True` if reversed).
-   - Confirm `Speed > 0%` spins the drive wheels **forward** (toggle `invert_throttle=True` if reversed).
-   - Tune `throttle_max_forward` (default `0xA0`) so `Speed = 100%` is fast yet controllable indoors without sliding off tight turns.
+2. Connect the PC to the car's WiFi network (`172.16.11.1`) and double-click **`launch_car.bat`** (or run `python start.py --source car`).
+3. In the Web App's **Real RC Car** tab, use the built-in **Safe Bench Test** buttons (`Left`, `Center`, `Right`, `Pulse Motor`, `Stop`):
+   - Confirm **Right** turns the front wheels right (otherwise check **Invert Steering** and tap **Save Hardware Calibration** — no code editing needed).
+   - Confirm **Pulse Motor** spins the drive wheels forward (otherwise check **Invert Throttle**).
+   - If the car pulls slightly left/right at `Wheel = 50%`, adjust **Steering Trim** in Live Tuning.
+   - Tune **Max Forward Throttle Byte** (default `160` / `0xA0`) so `Speed = 100%` is fast yet controllable indoors without sliding off tight turns.
+   - Select **Auto** (or explicitly **White Line** for dark mats / **Black Line** for pink & white foam boards) in Live Tuning.
 
 ---
 

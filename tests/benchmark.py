@@ -28,8 +28,12 @@ VIDEOS_DIR = Path(__file__).resolve().parents[1] / "videos"
 def run_sim_benchmark(
     config: Optional[SystemConfig] = None, duration_s: float = 60.0
 ) -> List[Dict[str, Any]]:
-    """Run closed-loop benchmark across all simulator presets + mirrored course."""
-    runs = [(name, False) for name in TRACK_PRESETS] + [("course_mat", True)]
+    """Run closed-loop benchmark across all simulator presets + mirrored classroom tracks."""
+    runs = [(name, False) for name in TRACK_PRESETS] + [
+        ("course_mat", True),
+        ("pink_board", True),
+        ("white_board", True),
+    ]
     results: List[Dict[str, Any]] = []
     for name, mirror in runs:
         cfg = config.snapshot() if config is not None else SystemConfig()

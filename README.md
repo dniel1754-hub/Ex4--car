@@ -33,7 +33,7 @@ Every fraction of a second (30+ times per second), the system runs a simple 4-st
                                                         └──────────────────────┘
 ```
 
-1. **See the Road (Hybrid Perception):** Using **OpenCV**, the computer looks at the bottom half of the video (ignoring chairs and room background), spots the white dashed center line and red-and-white curbs, and draws a smooth **yellow center line** on the screen. If the dashed line disappears for a split second, a built-in **memory/smoothing mechanism** remembers where the road was.
+1. **See the Road (Hybrid Perception):** Using **OpenCV**, the computer looks at the bottom half of the video (ignoring chairs and room background), automatically detects whether the track is a **dark asphalt mat (white dashed line)** or a **bright pink/white foam board (black dashed line)**, suppresses outer curbs/borders, and draws a smooth **yellow center line** on the screen. If the dashed line disappears for a split second, a built-in **memory/smoothing mechanism** remembers where the road was.
 2. **Decide How to Steer (PID Controller + Adaptive Speed):** The computer measures how far the car is from the yellow line and calculates two numbers:
    - **Wheel (`0%–100%`):** `50%` means straight ahead, above `50%` steers right (e.g., `55%` is slightly right), below `50%` steers left.
    - **Speed (`0%–100%`):** Automatically speeds up on straightaways and slows down before sharp turns. *(No reverse needed.)*
@@ -86,6 +86,10 @@ Every fraction of a second (30+ times per second), the system runs a simple 4-st
 ├── tests/                       # Pytest unit/integration suite & automated benchmark
 ├── recordings/                  # Saved race outputs (original.mp4, overlay.mp4, commands.csv)
 ├── videos/                      # Input FPV videos for offline testing & benchmarking
+├── launch_app.bat               # Windows 1-click launcher: Web App + opens browser
+├── launch_car.bat               # Windows 1-click launcher: Real WiFi RC Car dashboard
+├── launch_sim.bat               # Windows 1-click launcher: Live FPV Simulator window
+├── launch_video.bat             # Windows 1-click launcher: Real course mat video overlay
 ├── start.py                     # One-command Smartphone Web App launcher
 ├── run_video.py                 # CLI runner for recorded FPV videos (Gate 0 — Part 1)
 ├── run_sim.py                   # CLI runner for closed-loop FPV simulator (Gate 0 — Part 2)
@@ -107,7 +111,11 @@ pip install -r requirements.txt
 ```
 
 ### 2. Launch the Smartphone Web App
-Start with the built-in FPV simulator (or pass `--source car` / `--source video`):
+- **Windows (1-Click — No Terminal Needed):**
+  - Double-click **`launch_app.bat`** to open the full Simulator / Video / Car dashboard in your browser (`http://127.0.0.1:8000`).
+  - Double-click **`launch_car.bat`** when connected to the physical RC car's WiFi (`172.16.11.1`).
+  - *(You can also double-click `launch_sim.bat` for a direct OpenCV simulator window or `launch_video.bat` for the real mat video.)*
+- **Command Line:**
 ```bash
 python start.py
 ```
@@ -130,14 +138,25 @@ python run_video.py --input videos/<your_video>.mp4 --show --realtime
 Add `--debug` to inspect the ROI horizon line, horizontal slice centroids, and HSV white mask.
 
 ### Closed-Loop FPV Simulator (Gate 0 — Part 2)
-Run 60 seconds of autonomous driving across `course_mat`, `oval`, or `wavy` (add `--mirror` to drive the reverse direction):
+Run 60 seconds of autonomous driving across **8 built-in track layouts** — including **3 exact physical classroom tracks** (`course_mat`, `pink_board`, `white_board`) plus `double_hairpin`, `s_chicane`, `grand_prix`, `oval`, and `wavy`, and `--mirror` reversed direction (= 16 layouts):
 ```bash
 python run_sim.py --track course_mat --duration 60 --show --realtime
+python run_sim.py --track pink_board --duration 60 --show --realtime
+python run_sim.py --track white_board --duration 60 --show --realtime
 ```
 
-#### Sim-to-Real Camera & Overlay Comparison
+![Simulator Track Presets Overview](docs/images/sim_tracks_overview.png)
+*All 8 built-in simulator track presets — including the 3 physical classroom tracks (`course_mat`, `pink_board`, and `white_board #1`) plus 5 additional layouts.*
+
+#### Sim-to-Real Camera FOV & Board Overlays
 ![Custom FPV Simulator vs Real RC Car Camera](docs/images/sim_vs_real.png)
-*Left: Custom FPV simulator rendering the racing mat (`640x360`, low roof mount). Right: Frame from the course starter-repository video (`videos/20260629103348.mp4`, plain lab floor) used to match camera perspective and horizon height.*
+*Left: Custom FPV simulator calibrated to the physical mini RC roof camera (`108°` wide-angle FOV, `4.8 cm` height, `-1.5°` pitch, gentle barrel distortion, horizon at `~53%`). Right: Real classroom FPV frame from `videos/2026110811251900.mp4`.*
+
+![Pink and White Foam Board Autonomous Overlays](docs/images/pink_white_boards_overlay.png)
+*Autonomous dark-line detection (`line_mode="auto"`) driving the pink foam board and white foam board `#1` cleanly through straights and sharp 180° hairpins with zero lane departures.*
+
+![Real Classroom Racing-Mat Overlay](docs/images/real_overlay.png)
+*Calibrated real-time overlay on `videos/2026110811251900.mp4` (98.2% fresh detection, 0.0% failsafe, 12.1 ms mean CPU latency): straightaway (`Wheel: 54%`, `Speed: 70%`) and sharp 90° corner (`Wheel: 66%`, `Speed: 66%`).*
 
 ![Simulator Autonomous Overlay](docs/images/sim_overlay.png)
 *Closed-loop autonomous driving in the simulator showing the yellow lane-center curve and live `Wheel %` / `Speed %` overlay.*
@@ -154,7 +173,7 @@ Built on the UDP + RTSP protocol from the course starter repository ([`naomital/
    - **Control Port:** `23458` (16-byte UDP heartbeat @ 20 Hz with XOR checksum)
    - **Video Stream:** `rtsp://172.16.11.1/live/ch00_1`
 3. *(Optional sanity check)* Open `rtsp://172.16.11.1/live/ch00_1` in **VLC Media Player** (`Media > Open Network Stream`) to verify live video before running Python.
-4. **Bench safety check (wheels off the ground):** Launch `python start.py --source car`, verify `Wheel > 50%` turns right and `Speed > 0%` drives forward, then place the car on the track!
+4. **Bench safety check (wheels off the ground — directly in the Web App):** Double-click **`launch_car.bat`** (or run `python start.py --source car`), open the **Real RC Car** tab, tap **Left / Center / Right / Pulse Motor** in the Safe Bench Test box to verify polarity (toggle **Invert Steering / Invert Throttle** right in the browser if needed — zero code edits!), then place the car on the track and press **START RACE**!
 
 ---
 

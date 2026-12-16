@@ -19,6 +19,9 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
     "roi_bottom_ratio": (0.50, 1.00),
     "white_s_max": (0, 255),
     "white_v_min": (0, 255),
+    "dark_v_max": (20, 180),
+    "dark_contrast_min": (15, 120),
+    "auto_bright_road_v": (80, 210),
     "red_h_low_max": (0, 40),
     "red_h_high_min": (140, 180),
     "red_s_min": (0, 255),
@@ -55,6 +58,9 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
 _INT_FIELDS = {
     "white_s_max",
     "white_v_min",
+    "dark_v_max",
+    "dark_contrast_min",
+    "auto_bright_road_v",
     "red_h_low_max",
     "red_h_high_min",
     "red_s_min",
@@ -74,21 +80,34 @@ _BOOL_FIELDS = {
     "draw_debug",
 }
 
+_VALID_LINE_MODES = {"auto", "white", "dark"}
+
 
 @dataclass
 class SystemConfig:
     """Centralized, thread-safe configuration for perception, control & recording."""
 
     # --- Perception: Region of Interest (FR-02) ---
-    # Lower ~48% of the frame ignores lab chairs, desks, and ceiling lights.
-    roi_top_ratio: float = 0.52
+    # Lower ~43% of the frame ignores lab chairs, desks, podium rails, and lights.
+    roi_top_ratio: float = 0.57
     roi_bottom_ratio: float = 1.00
 
     # --- Perception: HSV White Dashed Center-Line Filter (FR-03) ---
-    # Low saturation rejects yellow crossing strips, red curbs, and green grass.
-    # High value rejects dark asphalt and faint grey directional chevron arrows.
-    white_s_max: int = 65
-    white_v_min: int = 185
+    # Calibrated on real classroom FPV video under auto-exposure dimming:
+    # Low saturation (<=45) rejects beige walls, yellow stripes, sand & red curbs.
+    # Value (>=140) catches dimmed white dashes while keeping checkered start/finish
+    # squares separate from curbs and rejecting dark asphalt & grey chevrons.
+    white_s_max: int = 45
+    white_v_min: int = 140
+
+    # --- Perception: Bright-Board Dark-Line Mode (Pink / White Foam Boards) ---
+    # "auto" measures median brightness of the lower-center road patch:
+    #   - Dark asphalt mat (median V < auto_bright_road_v) -> white dashed line.
+    #   - Bright pink/white board (median V >= auto_bright_road_v) -> black dashed line.
+    line_mode: str = "auto"  # "auto" | "white" | "dark"
+    dark_v_max: int = 72
+    dark_contrast_min: int = 42
+    auto_bright_road_v: int = 128
 
     # --- Perception: Red-and-White Curb Handling ---
     # White blocks on the red-and-white border touch red pixels; suppressing
@@ -112,15 +131,15 @@ class SystemConfig:
 
     # --- Perception: Memory, Smoothing & Lookahead (FR-04) ---
     ema_alpha: float = 0.60
-    lookahead_ratio: float = 0.42
+    lookahead_ratio: float = 0.35
     target_offset: float = 0.0
     proc_width: int = 640
 
     # --- Controller: PID Steering (FR-07) ---
     # Wheel = clip(50 + trim + u(t) * 50, 0, 100); 50 = straight, >50 = right.
-    kp: float = 0.85
+    kp: float = 1.05
     ki: float = 0.00
-    kd: float = 0.18
+    kd: float = 0.16
     integral_limit: float = 0.30
     steering_trim: float = 0.0
 
@@ -162,6 +181,8 @@ class SystemConfig:
             self.roi_bottom_ratio = min(1.0, self.roi_top_ratio + 0.10)
         if self.min_speed > self.max_speed:
             self.min_speed = self.max_speed
+        mode = str(self.line_mode).strip().lower()
+        self.line_mode = mode if mode in _VALID_LINE_MODES else "auto"
 
     def update(self, **kwargs: Any) -> Dict[str, Any]:
         """Thread-safely update one or more config fields with range clamping."""
@@ -179,6 +200,11 @@ class SystemConfig:
                     setattr(self, key, int(round(float(raw_val))))
                 elif key in _NUMERIC_BOUNDS:
                     setattr(self, key, float(raw_val))
+                elif key == "line_mode":
+                    mode = str(raw_val).strip().lower()
+                    if mode not in _VALID_LINE_MODES:
+                        raise ValueError(f"Invalid line_mode '{raw_val}'. Choose from {sorted(_VALID_LINE_MODES)}.")
+                    setattr(self, key, mode)
                 else:
                     setattr(self, key, str(raw_val))
             self._clamp_all()
