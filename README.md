@@ -4,6 +4,17 @@
 
 ---
 
+## 🎥 The Real Car Driving (v2.5, 27.12.2026)
+
+| From the car's camera (what the computer sees) | From above (phone video) |
+|---|---|
+| [![FPV run with tracking overlay](docs/race_video/preview_fpv.gif)](docs/race_video/best_run_v2.5_overlay.mp4) | [![Top view of the car on the board](docs/race_video/preview_top.gif)](docs/race_video/best_run_top_view.mp4) |
+| [▶ Full video (33 s)](docs/race_video/best_run_v2.5_overlay.mp4): yellow = the lane path the car follows | [▶ Full video (65 s)](docs/race_video/best_run_top_view.mp4) |
+
+Best run so far: 33 s on the class pink board with no stops, about one lap every 8.8 s. More in [docs/race_video](docs/race_video/README.md).
+
+---
+
 ## 🌟 What Is This Project? (Plain-English Overview)
 
 Imagine placing a tiny live-streaming camera on the roof of a toy race car so you can see the track from the driver's seat. This is called **FPV (First-Person View)**.
