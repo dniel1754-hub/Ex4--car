@@ -21,7 +21,7 @@ def test_lane_inside_the_turning_circle_starts_a_backup():
     cfg = SystemConfig(backup_sec=0.5, min_turn_radius_cm=11.0)
     c = PIDController(cfg)
     c._last_turn_wheel = 100.0  # Already at full right lock.
-    hairpin = [(x * 0.5, 6.0) for x in range(0, 26)]  # Lane crosses right in front, to the right.
+    hairpin = [(x * 0.5, 4.0) for x in range(0, 26)]  # Lane crosses right in front, to the right.
     cmds = [c.compute(_seen(hairpin), dt=1 / 30) for _ in range(40)]
     statuses = [k.status for k in cmds]
     assert "BACKUP" in statuses

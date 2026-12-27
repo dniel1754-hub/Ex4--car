@@ -162,6 +162,10 @@ class PIDController:
     # --- 3-point turn ----------------------------------------------------------
     BACKUP_BRAKE_SEC = 0.15  # Stop before and after reversing (motor and steering settle).
     BACKUP_LOSS_TRIES = 3  # A lost lane stopped the car for good on 27.12; retry this often.
+    # v2.4 backed up 7 times in 9 s on a curve it was already making going forward, so a
+    # backup needs the lane clearly inside the circle for a while, and a pause after one.
+    BACKUP_NEED_FRAMES = 5
+    BACKUP_COOL_SEC = 2.0
 
     def _needs_backup(self, cfg: SystemConfig, perception: PerceptionResult) -> bool:
         """True when the car, already at full lock, cannot make the turn ahead going forward."""
@@ -190,7 +194,7 @@ class PIDController:
         # The lane passes inside that circle: going forward the car cannot stay on it.
         inside = float(np.min(dist)) < radius * cfg.backup_ratio
         self._backup_need = self._backup_need + 1 if inside else 0
-        return self._backup_need >= 3
+        return self._backup_need >= self.BACKUP_NEED_FRAMES
 
     def _backup_command(self, perception: PerceptionResult, step: float, frame_age_sec: float,
                         enabled: bool) -> Optional[ControlCommand]:
@@ -217,7 +221,7 @@ class PIDController:
             wheel, speed = lock, 0.0
         else:
             self._backup_t, self._backup_need = None, 0
-            self._backup_cool = 1.0
+            self._backup_cool = self.BACKUP_COOL_SEC
             self._lost_sec = 0.0
             self._integral, self._prev_error, self._comp_error = 0.0, None, None
             return None

@@ -207,8 +207,8 @@ class SystemConfig:
     # lane passes inside the car's tightest turning circle (radius times ``backup_ratio``),
     # or when the lane is lost at full lock.
     backup_sec: float = 0.0
-    backup_speed: float = 100.0  # 60% barely moved the real car backwards (27.12.2026).
-    backup_ratio: float = 1.0
+    backup_speed: float = 80.0  # 60% barely moved the real car back, 100% jumped too far (27.12.2026).
+    backup_ratio: float = 0.8  # 1.0 backed up on curves the car could make (v2.4).
     turn_radius_left_cm: float = 15.0  # Measured 27.12.2026 (right: min_turn_radius_cm).
     # Drop to min_speed while the visible lane turns more than this ahead (0 = off): with
     # Max Speed 100 the car reached a corner at full speed and left the board (27.12.2026).
