@@ -2,7 +2,8 @@
 
 [![FPV run](preview_fpv.gif)](best_run_v2.5_overlay.mp4) [![Top view](preview_top.gif)](best_run_top_view.mp4)
 
-Click a preview for the full video.
+Click a preview for the full video. Both show the same run: left from the car's camera, right
+filmed from above with a phone.
 
 `best_run_v2.5_overlay.mp4`: the car's own FPV camera with the tracker overlay (yellow: the lane
 path it follows; top right: processing time, FPS and software version). Recording
@@ -17,4 +18,4 @@ path it follows; top right: processing time, FPS and software version). Recordin
 Settings: `start-car-reverse.cmd` (backup 0.35 s at 80 % reverse), centre line (wide entry 0),
 max speed raised from the slider during the run (up to 97 %).
 
-`best_run_top_view.mp4`: the car on the board filmed from above with a phone (65 s, 27.12.2026).
+`best_run_top_view.mp4`: the same run filmed from above with a phone (65 s, 27.12.2026).

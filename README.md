@@ -6,12 +6,12 @@
 
 ## 🎥 The Real Car Driving (v2.5, 27.12.2026)
 
-| From the car's camera (what the computer sees) | From above (phone video) |
+| From the car's camera (what the computer sees) | The same run from above (phone video) |
 |---|---|
 | [![FPV run with tracking overlay](docs/race_video/preview_fpv.gif)](docs/race_video/best_run_v2.5_overlay.mp4) | [![Top view of the car on the board](docs/race_video/preview_top.gif)](docs/race_video/best_run_top_view.mp4) |
 | [▶ Full video (33 s)](docs/race_video/best_run_v2.5_overlay.mp4): yellow = the lane path the car follows | [▶ Full video (65 s)](docs/race_video/best_run_top_view.mp4) |
 
-Best run so far: 33 s on the class pink board with no stops, about one lap every 8.8 s. More in [docs/race_video](docs/race_video/README.md).
+Our best run so far, filmed from both sides: the class pink board, no stops, about one lap every 8.8 s. The car's recording covers 33 s of it. More in [docs/race_video](docs/race_video/README.md).
 
 ---
 
