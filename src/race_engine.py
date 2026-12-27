@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import traceback
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -15,6 +18,7 @@ from src.car_interface import (
     RealCarConfig,
     RealRCCarSource,
     SimSource,
+    VIDEO_REOPEN_SEC,
     build_packet,
     create_source,
     speed_to_throttle_byte,
@@ -45,6 +49,59 @@ def _make_placeholder_frame(message: str = "NO VIDEO", w: int = 640, h: int = 36
     return img
 
 
+MAX_START_FRAME_AGE_SEC = 1.0
+SLOW_PROCESSING_MS = 120.0
+SLOW_FRAME_GAP_SEC = 0.15
+
+
+class StallBooster:
+    """Raises the speed while the car is told to drive but the floor in view stands still.
+
+    Measured on the recordings: the image difference below is 0.4-1.3 on a standing car
+    and about 2 or more on a moving one, even at crawling speed.
+    """
+
+    MOTION_THRESHOLD = 1.5
+    COMPARE_SEC = 0.4
+    STILL_SEC = 0.5
+    RAMP_PER_SEC = 25.0
+    DROP_PER_SEC = 150.0
+    MAX_SPEED = 60.0
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._history: Deque[Tuple[float, np.ndarray]] = deque()
+        self._still_since: Optional[float] = None
+        self._boost = 0.0
+
+    def update(self, frame: np.ndarray, ts: float, speed: float) -> float:
+        """Return the speed to send for a normal (non-failsafe) driving command."""
+        # Only the lower half: people walking behind the track are not car motion.
+        floor = cv2.resize(frame[frame.shape[0] // 2:], (64, 18), interpolation=cv2.INTER_AREA)
+        small = cv2.cvtColor(floor, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if speed <= 0.0 or (self._history and ts - self._history[-1][0] > 0.5):
+            self.reset()  # Stopped, or a video gap: nothing is known about motion.
+        dt = ts - self._history[-1][0] if self._history else 0.0
+        self._history.append((ts, small))
+        while len(self._history) > 2 and ts - self._history[1][0] >= self.COMPARE_SEC:
+            self._history.popleft()
+
+        old_ts, old = self._history[0]
+        if speed <= 0.0 or ts - old_ts < self.COMPARE_SEC:
+            return speed
+        if float(np.mean(np.abs(small - old))) >= self.MOTION_THRESHOLD:
+            self._still_since = None
+            self._boost = max(0.0, self._boost - self.DROP_PER_SEC * dt)
+        else:
+            if self._still_since is None:
+                self._still_since = old_ts
+            if ts - self._still_since >= self.STILL_SEC:
+                self._boost = min(max(0.0, self.MAX_SPEED - speed), self._boost + self.RAMP_PER_SEC * dt)
+        return max(speed, min(self.MAX_SPEED, speed + self._boost))
+
+
 class RaceEngine:
     """Thread-safe real-time autonomous driving engine backing the Web UI."""
 
@@ -59,8 +116,11 @@ class RaceEngine:
         self.car_config = car_config if car_config is not None else RealCarConfig()
         if isinstance(source, RealRCCarSource):
             self.car_config = source.car_config
+        self._sync_turn_radius(source)
         self.detector = LaneDetector(config)
         self.controller = PIDController(config)
+        self._booster = StallBooster()
+        self._bench_abort = threading.Event()  # Set to end a running circle test.
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -75,6 +135,9 @@ class RaceEngine:
         self._race_finished: bool = False
         self._last_recording: Optional[Dict[str, Any]] = None
         self._error: str = ""
+        self._start_error: str = ""  # Why the last START was refused.
+        self._rec_start: float = 0.0
+        self._connecting: bool = False  # A source is being opened outside the lock.
 
         self._pending_switch: Optional[Tuple[str, Dict[str, Any]]] = None
         self._last_raw_frame: Optional[np.ndarray] = None
@@ -98,6 +161,13 @@ class RaceEngine:
             "active_line_mode": "white",
             "source_cue": "none",
         }
+
+    def _sync_turn_radius(self, source: FrameSource) -> None:
+        """Tell the lane tracker how tightly the active car can turn."""
+        if isinstance(source, RealRCCarSource):
+            self.config.update(min_turn_radius_cm=self.car_config.effective_turn_radius_cm())
+        elif isinstance(source, SimSource):
+            self.config.update(min_turn_radius_cm=SystemConfig().min_turn_radius_cm)
 
     def start(self) -> None:
         """Open the initial source and start the background control loop."""
@@ -133,9 +203,20 @@ class RaceEngine:
     def start_race(self) -> Dict[str, Any]:
         """Enable autonomous driving, reset 60s timer, and start recording if enabled."""
         with self._lock:
+            if self._connecting or self._pending_switch is not None:
+                return self.status()
+            age = time.monotonic() - self._last_frame_ts
+            if self.source.is_live and (self._last_raw_frame is None or age > MAX_START_FRAME_AGE_SEC):
+                self._start_error = (
+                    "Race not started: no live video from the car. Check that this PC is on the "
+                    "car's WiFi and wait for the picture to move, then press START again."
+                )
+                return self.status()
+            self._start_error = ""
             self._close_recorder_locked()
             self.detector.reset()
             self.controller.reset()
+            self._booster.reset()
             if isinstance(self.source, SimSource):
                 self.source.reset()
 
@@ -153,6 +234,7 @@ class RaceEngine:
 
     def stop_race(self) -> Dict[str, Any]:
         """Halt autonomous driving, center/stop car, and finalize any active recording."""
+        self._bench_abort.set()
         with self._lock:
             was_running = self._running
             self._running = False
@@ -196,7 +278,7 @@ class RaceEngine:
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             with self._lock:
-                if self._pending_switch is None:
+                if self._pending_switch is None and not self._connecting:
                     break
             time.sleep(0.01)
         return self.status()
@@ -227,14 +309,46 @@ class RaceEngine:
             updated = self.car_config.update(**kwargs)
             if isinstance(self.source, RealRCCarSource):
                 self.source.car_config = self.car_config
+                self._sync_turn_radius(self.source)
             return updated
+
+    CIRCLE_TEST_SEC = 6.0
+
+    def _circle_test(self, act: str) -> Dict[str, Any]:
+        """Drive slowly at full lock for a few seconds, to measure the real turning circle.
+
+        Ends early on any other bench button, START, a source switch or a closed car link.
+        """
+        wheel = 0.0 if act == "circle_left" else 100.0
+        with self._lock:
+            if self._running:
+                raise RuntimeError("Stop the race before running a bench test.")
+            src = self.source
+            speed = max(1.0, min(self.config.snapshot().min_speed, 60.0))
+            self._bench_abort.clear()
+        if not isinstance(src, RealRCCarSource) or src._sock is None:
+            raise ValueError("The circle test needs a connected real car.")
+        end = time.monotonic() + self.CIRCLE_TEST_SEC
+        try:
+            while time.monotonic() < end and not self._bench_abort.is_set():
+                with self._lock:
+                    if self._running or self.source is not src:
+                        break
+                src.send_command(wheel, speed)
+                time.sleep(0.05)
+        finally:
+            src.send_command(50.0, 0.0)
+        return {"ok": True, "action": act, "mode": "car", "wheel": wheel, "speed": speed}
 
     def bench_test_car(self, action: str) -> Dict[str, Any]:
         """Run a short, safe bench test (left/right/center/forward/stop) while stopped."""
         act = str(action).strip().lower()
+        if act in ("circle_left", "circle_right"):
+            return self._circle_test(act)
+        self._bench_abort.set()  # Any other button (Stop included) ends a running circle test.
         actions = {
-            "left": (18.0, 0.0, 0.40),
-            "right": (82.0, 0.0, 0.40),
+            "left": (0.0, 0.0, 0.60),
+            "right": (100.0, 0.0, 0.60),
             "center": (50.0, 0.0, 0.15),
             "forward": (50.0, 35.0, 0.35),
             "stop": (50.0, 0.0, 0.10),
@@ -319,7 +433,9 @@ class RaceEngine:
                 "last_lap": self._telemetry["last_lap"],
                 "departures": int(self._telemetry["departures"]),
                 "last_recording": self._last_recording,
-                "error": self._error,
+                "error": self._error or self._start_error or ("Connecting..." if self._connecting else ""),
+                "connecting": self._connecting,
+                "video": self.source.telemetry() if self.source.is_live else {},
                 "race_finished": self._race_finished,
             }
 
@@ -329,12 +445,21 @@ class RaceEngine:
         prefix = self.source.name.replace(":", "_")
         out_dir = make_session_dir(cfg.recordings_dir, prefix=prefix)
         self._recorder = RaceRecorder(out_dir, fps=fps, frame_size=(w, h))
+        self._rec_start = time.monotonic()
 
     def _close_recorder_locked(self) -> None:
         if self._recorder is not None:
             summary = self._recorder.close()
             self._last_recording = summary.to_dict()
             self._recorder = None
+            if isinstance(self.source, RealRCCarSource):
+                stats = self.source.video_stats(since=self._rec_start)
+                self._last_recording["video"] = stats
+                try:
+                    path = summary.output_dir / "video_stats.json"
+                    path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
 
     def _apply_pending_switch(self) -> None:
         with self._lock:
@@ -343,26 +468,38 @@ class RaceEngine:
                 return
             kind, kwargs = pending
             self._pending_switch = None
-
-            try:
-                self.source.close()
-            except Exception:
-                pass
-
+            self._connecting = True
+            old = self.source
             self.detector.reset()
             self.controller.reset()
             self._last_raw_frame = None
             self._race_finished = False
+            self._start_error = ""
+            self._error = ""
 
-            try:
-                new_src = create_source(kind, **kwargs)
-                new_src.open()
+        # Opening the car's video can block for seconds, so never hold the lock here.
+        self._publish_frame(_make_placeholder_frame("CONNECTING..."))
+        new_src: Optional[FrameSource] = None
+        error = ""
+        try:
+            old.close()
+        except Exception:
+            pass
+        try:
+            new_src = create_source(kind, **kwargs)
+            new_src.open()
+        except Exception as exc:
+            error = str(exc)
+
+        with self._lock:
+            self._connecting = False
+            self._error = error
+            if not error and new_src is not None:
                 self.source = new_src
-                self._error = ""
+                self._sync_turn_radius(new_src)
                 self._last_frame_ts = time.monotonic()
-            except Exception as exc:
-                self._error = str(exc)
-                self._publish_frame(_make_placeholder_frame(f"SOURCE ERROR\n{self._error}"))
+        if error:
+            self._publish_frame(_make_placeholder_frame(f"SOURCE ERROR\n{error}"))
 
     def _publish_frame(self, bgr: np.ndarray) -> None:
         jpg = self._encode_jpeg(bgr)
@@ -376,6 +513,22 @@ class RaceEngine:
         return buf.tobytes() if ok else b""
 
     def _run_loop(self) -> None:
+        """Run the engine loop; an unexpected error stops the race instead of killing the loop."""
+        while not self._stop_event.is_set():
+            try:
+                self._run_loop_body()
+            except Exception:
+                traceback.print_exc()
+                with self._lock:
+                    self._running = False
+                    self._error = ""
+                try:
+                    self.source.send_command(50.0, 0.0)
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+    def _run_loop_body(self) -> None:
         fps_ema = 0.0
         next_tick = time.monotonic()
 
@@ -399,10 +552,12 @@ class RaceEngine:
                 continue
 
             frame, frame_ts = item
+            frame_gap = frame_ts - self._last_frame_ts
             self._last_frame_ts = frame_ts
 
             with self._lock:
                 self._last_raw_frame = frame
+                self._start_error = ""  # Video is back.
                 running = self._running
                 rec_enabled = self._record_enabled
                 race_start = self._race_start
@@ -436,6 +591,14 @@ class RaceEngine:
                 frame_age_sec=0.0,
                 enabled=running,
             )
+            if src.is_live:
+                drive = cmd.speed if running and not cmd.failsafe_active else 0.0
+                boosted = self._booster.update(frame, frame_ts, drive)
+                if drive > 0.0:
+                    cmd.speed = boosted
+                    # A slow loop (busy PC, stuttering video) reacts late: drive at turn speed.
+                    if perception.processing_ms > SLOW_PROCESSING_MS or frame_gap > SLOW_FRAME_GAP_SEC:
+                        cmd.speed = min(cmd.speed, max(1.0, cfg.min_speed))
             proc_ms = (time.perf_counter() - t0) * 1000.0
             inst_fps = 1000.0 / max(0.5, proc_ms)
             fps_ema = inst_fps if fps_ema == 0.0 else (0.2 * inst_fps + 0.8 * fps_ema)
@@ -460,13 +623,18 @@ class RaceEngine:
                 cv2.putText(overlay, lap_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (20, 20, 20), 3, cv2.LINE_AA)
                 cv2.putText(overlay, lap_txt, (12, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 240, 240), 1, cv2.LINE_AA)
 
-            if running:
-                try:
-                    src.send_command(cmd.wheel, cmd.speed)
-                except Exception:
-                    pass
-
             with self._lock:
+                # STOP may have been pressed while this frame was processed: re-check
+                # under the lock so a stale drive command never follows the stop command.
+                if running and not self._running:
+                    running = False
+                    cmd = self.controller.compute(perception, enabled=False)
+                if running:
+                    try:
+                        src.send_command(cmd.wheel, cmd.speed)
+                    except Exception:
+                        pass
+
                 if running and self._recorder is not None and self._recorder.is_open:
                     ts_rec = (
                         (self._rec_frame_idx / max(1.0, src.fps))
@@ -521,12 +689,25 @@ class RaceEngine:
     def _handle_missing_frame(self, src: FrameSource, now: float) -> None:
         cfg = self.config.snapshot()
         with self._lock:
+            # The 60 s race also ends while the video is gone, so its recording is closed.
+            if self._running and self._race_start is not None and now - self._race_start >= self._race_duration:
+                self._running = False
+                self._race_finished = True
+                self._race_start = None
+                try:
+                    src.send_command(50.0, 0.0)
+                except Exception:
+                    pass
+                self._close_recorder_locked()
             running = self._running
             last_raw = self._last_raw_frame
             stall_age = now - self._last_frame_ts
 
         if src.is_live and running and stall_age > cfg.max_feed_stall_sec:
             cmd = self.controller.make_failsafe_command("feed_stall")
+            self._booster.reset()
+            if stall_age > VIDEO_REOPEN_SEC:
+                self.detector.reset()  # After a long gap the old path must not steer the car.
             try:
                 src.send_command(cmd.wheel, cmd.speed)
             except Exception:

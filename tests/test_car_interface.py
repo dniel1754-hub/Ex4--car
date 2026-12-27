@@ -87,3 +87,126 @@ def test_sim_source_lifecycle() -> None:
         assert tel["sim_time"] > 0.0
     finally:
         src.close()
+
+
+def test_low_delay_video_uses_few_decoder_threads(monkeypatch) -> None:
+    import src.car_interface as ci
+
+    opened = []
+
+    class Capture:
+        def __init__(self, url, api, params):
+            opened.append(list(params))
+
+        def set(self, *_a):
+            return True
+
+    monkeypatch.setattr(ci.cv2, "VideoCapture", Capture)
+    car = ci.RealRCCarSource(ci.RealCarConfig())
+    car._open_capture()
+    params = opened[-1]
+    assert params[params.index(ci.cv2.CAP_PROP_N_THREADS) + 1] == ci.LOW_DELAY_DECODER_THREADS
+    assert 1 < ci.LOW_DELAY_DECODER_THREADS < 8
+    assert car.video_mode == "low_delay"
+
+    car.car_config.update(low_delay_video=False)
+    car._open_capture()
+    assert ci.cv2.CAP_PROP_N_THREADS not in opened[-1]
+    assert car.video_mode == "normal"
+
+
+def test_low_delay_falls_back_when_frames_come_too_slowly(monkeypatch) -> None:
+    import time as _time
+
+    import src.car_interface as ci
+
+    class Capture:
+        def __init__(self, url, api, params):
+            self.low = ci.cv2.CAP_PROP_N_THREADS in params
+
+        def set(self, *_a):
+            return True
+
+        def isOpened(self):
+            return True
+
+        def read(self):
+            _time.sleep(0.15 if self.low else 0.02)  # ~7 vs ~50 frames/s
+            return True, ci.np.zeros((360, 640, 3), ci.np.uint8)
+
+        def get(self, _p):
+            return 25.0
+
+        def release(self):
+            return None
+
+    class Sock:
+        def __init__(self, *_a):
+            pass
+
+        def sendto(self, *_a):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ci.cv2, "VideoCapture", Capture)
+    monkeypatch.setattr(ci.socket, "socket", Sock)
+    monkeypatch.setattr(ci, "LOW_DELAY_CHECK_SEC", 0.6)
+    car = ci.RealRCCarSource(ci.RealCarConfig())
+    car.open()
+    try:
+        assert car.telemetry()["mode"] == "low_delay"
+        deadline = _time.monotonic() + 3.0
+        while car.telemetry()["mode"] != "normal" and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert car.telemetry()["mode"] == "normal"
+        assert car.telemetry()["reconnects"] == 1
+    finally:
+        car.close()
+
+
+def test_low_delay_falls_back_when_the_stream_gives_no_frame(monkeypatch) -> None:
+    import src.car_interface as ci
+
+    modes = []
+
+    class Capture:
+        def __init__(self, url, api, params):
+            self.low = ci.cv2.CAP_PROP_N_THREADS in params
+            modes.append(self.low)
+
+        def set(self, *_a):
+            return True
+
+        def isOpened(self):
+            return True
+
+        def read(self):
+            return (False, None) if self.low else (True, ci.np.zeros((360, 640, 3), ci.np.uint8))
+
+        def get(self, _p):
+            return 25.0
+
+        def release(self):
+            return None
+
+    class Sock:
+        def __init__(self, *_a):
+            pass
+
+        def sendto(self, *_a):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ci.cv2, "VideoCapture", Capture)
+    monkeypatch.setattr(ci.socket, "socket", Sock)
+    car = ci.RealRCCarSource(ci.RealCarConfig())
+    car.open()
+    try:
+        assert modes[:2] == [True, False]
+        assert car.telemetry()["mode"] == "normal"
+    finally:
+        car.close()

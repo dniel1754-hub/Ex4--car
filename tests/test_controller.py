@@ -115,3 +115,111 @@ def test_target_offset_shifts_perceived_error() -> None:
     r1 = det_shifted.process(frame)
     assert abs(r0.error) < 0.05
     assert r1.error == pytest.approx(r0.error - 0.25, abs=0.03)
+
+
+def _lost(frames: int) -> PerceptionResult:
+    return PerceptionResult(detected=False, used_memory=False, has_estimate=True, error=0.0,
+                            target_point=None, lost_frames=frames)
+
+
+def _seen(error: float) -> PerceptionResult:
+    return PerceptionResult(detected=True, used_memory=False, has_estimate=True, error=error,
+                            target_point=(320, 300), lost_frames=0, steer_direct=True)
+
+
+def test_recovery_keeps_turning_the_same_way_then_stops() -> None:
+    cfg = SystemConfig(recovery_sec=1.0, min_speed=30.0, max_speed=40.0)
+    ctrl = PIDController(cfg)
+    assert ctrl.compute(_seen(0.8), dt=0.1).wheel > 85.0  # Hard right while the line is seen.
+    cmds = [ctrl.compute(_lost(cfg.max_lost_frames + 1 + i), dt=0.1) for i in range(15)]
+    turning = [c for c in cmds if c.status == "RECOVERY"]
+    assert 9 <= len(turning) <= 11, "about recovery_sec of turning"
+    assert all(c.wheel == 100.0 and c.speed == 30.0 and not c.failsafe_active for c in turning)
+    assert cmds[-1].failsafe_active and cmds[-1].speed == 0.0
+
+
+def test_no_recovery_when_driving_straight_or_disabled() -> None:
+    for cfg, error in ((SystemConfig(), 0.05), (SystemConfig(recovery_sec=0.0), -0.9)):
+        ctrl = PIDController(cfg)
+        ctrl.compute(_seen(error), dt=0.1)
+        cmd = ctrl.compute(_lost(cfg.max_lost_frames + 1), dt=0.1)
+        assert cmd.failsafe_active and cmd.speed == 0.0
+
+
+def test_recovery_starts_fresh_after_the_line_is_seen_again() -> None:
+    cfg = SystemConfig(recovery_sec=0.5)
+    ctrl = PIDController(cfg)
+    ctrl.compute(_seen(-0.8), dt=0.1)
+    for i in range(4):
+        assert ctrl.compute(_lost(16 + i), dt=0.1).wheel == 0.0
+    ctrl.compute(_seen(-0.8), dt=0.1)
+    assert ctrl.compute(_lost(16), dt=0.1).status == "RECOVERY"
+
+
+def test_predicted_pose_replays_the_commands_already_sent() -> None:
+    import math
+
+    cfg = SystemConfig(latency_sec=0.5, car_speed_cm_s_min=10.0, car_speed_cm_s_max=10.0, min_turn_radius_cm=12.0)
+    ctrl = PIDController(cfg)
+    ctrl._clock = 1.0
+    ctrl._history.extend([(0.0, 50.0, 40.0), (0.2, 50.0, 40.0)])
+    x, z, th = ctrl._predicted_pose(cfg)
+    assert x == pytest.approx(0.0) and th == pytest.approx(0.0)
+    assert z == pytest.approx(10.0 * 0.5)  # Only the last latency_sec of driving counts.
+
+    ctrl._history.clear()
+    ctrl._history.append((0.0, 100.0, 40.0))  # Full right lock.
+    x, z, th = ctrl._predicted_pose(cfg)
+    assert th == pytest.approx(10.0 * 0.5 / 12.0)
+    assert x > 0.0 and z > 0.0
+    assert math.hypot(x, z) == pytest.approx(2 * 12.0 * math.sin(th / 2), rel=1e-6)
+
+
+def test_compensation_counts_the_turn_already_under_way() -> None:
+    # A straight lane 2 cm to the right. While the car is already turning hard right, the
+    # compensated command must ask for less right turn than the delayed picture suggests.
+    path = [(2.0, z) for z in range(4, 30)]
+    seen = PerceptionResult(detected=True, used_memory=False, has_estimate=True, error=0.3,
+                            target_point=(320, 300), lost_frames=0, steer_direct=True, ground_path=path)
+    plain = PIDController(SystemConfig(latency_sec=0.0, wide_entry_cm=0.0)).compute(seen, dt=0.1)
+    cfg = SystemConfig(latency_sec=0.5, wide_entry_cm=0.0, ema_alpha=1.0)
+    ctrl = PIDController(cfg)
+    for _ in range(6):
+        ctrl._clock += 0.1
+        ctrl._history.append((ctrl._clock, 100.0, 50.0))
+    assert ctrl.compute(seen, dt=0.1).wheel < plain.wheel - 10.0
+
+
+def test_hairpin_rule_holds_the_outside_then_turns_at_full_lock() -> None:
+    import math
+
+    import numpy as np
+
+    # Straight for 10 cm, then a right U-turn of radius 9 cm (centre at x=9, z=10).
+    a = np.linspace(0, math.pi, 40)
+    path = np.vstack((np.column_stack((np.zeros(20), np.linspace(0.5, 10, 20))),
+                      np.column_stack((9 - 9 * np.cos(a), 10 + 9 * np.sin(a)))))
+    cfg = SystemConfig(hairpin_radius_cm=10.7, hairpin_turn_in_cm=2.0, wide_entry_cm=3.0, latency_sec=0.0)
+    ctrl = PIDController(cfg)
+    far = ctrl._hairpin_error(cfg, path)
+    assert ctrl._hairpin_mode == "hold" and far is not None and far < 0.2  # Not turning yet.
+    near = path - [0.0, 12.0]  # Corner centre beside the rear axle (3 cm behind the camera).
+    near = near[near[:, 1] > 0.5]
+    assert ctrl._hairpin_error(cfg, near) == 1.0 and ctrl._hairpin_mode == "turn"
+    assert ctrl._hairpin_error(SystemConfig(), path) is None  # Off by default.
+
+
+def test_slows_to_turn_speed_before_a_corner_in_view() -> None:
+    import math
+
+    import numpy as np
+
+    straight = [(0.0, float(z)) for z in range(2, 28)]
+    a = np.linspace(0, math.pi / 2, 20)
+    corner = straight[:12] + [(8 - 8 * math.cos(t), 13 + 8 * math.sin(t)) for t in a]
+    cfg = SystemConfig(min_speed=36.0, max_speed=100.0, latency_sec=0.0, wide_entry_cm=0.0)
+    for path, fast in ((straight, True), (corner, False)):
+        seen = PerceptionResult(detected=True, used_memory=False, has_estimate=True, error=0.0,
+                                target_point=(320, 300), lost_frames=0, steer_direct=True, ground_path=path)
+        speed = PIDController(cfg).compute(seen, dt=0.05).speed
+        assert (speed > 90.0) if fast else (speed == 36.0)

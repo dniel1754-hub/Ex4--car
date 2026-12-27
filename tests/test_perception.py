@@ -130,4 +130,5 @@ def test_bright_pink_and_white_boards_auto_dark_line_detection() -> None:
         assert res.detected is True, f"Failed to detect center line on {track_name}"
         assert res.active_line_mode == "dark", f"Auto mode should pick dark line on {track_name}"
         assert abs(res.error) < 0.15, f"Centered error too large on {track_name}: {res.error}"
-        assert res.processing_ms < 33.0
+        typical_ms = float(np.median([det.process(frame).processing_ms for _ in range(15)]))
+        assert typical_ms < 33.0

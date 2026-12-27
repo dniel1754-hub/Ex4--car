@@ -10,11 +10,16 @@ Covers SRS requirements:
 
 from __future__ import annotations
 
+import math
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
+
 from src.config import SystemConfig
+from src.ground_lane import _outside_shift
 from src.perception import PerceptionResult
 
 
@@ -34,6 +39,16 @@ class ControlCommand:
     status: str = "RUNNING"  # "RUNNING" | "MEMORY" | "SEARCHING" | "FAILSAFE" | "STOPPED"
 
 
+def _turn_ahead_deg(path) -> float:
+    """Largest heading change along the visible lane path (degrees, 0 without a path)."""
+    if len(path) < 6:
+        return 0.0
+    p = np.asarray(path, dtype=np.float64)
+    d = np.diff(p, axis=0)
+    turn = np.unwrap(np.arctan2(d[:, 0], d[:, 1]))
+    return float(np.degrees(np.max(np.abs(turn - turn[0]))))
+
+
 class PIDController:
     """Real-time PID steering + adaptive speed controller with automatic failsafe."""
 
@@ -43,6 +58,12 @@ class PIDController:
         self._prev_error: Optional[float] = None
         self._last_update_time: Optional[float] = None
         self._last_frame_time: Optional[float] = None
+        self._last_turn_wheel: float = 50.0  # Last steering while the lane was seen.
+        self._lost_sec: float = 0.0  # Time since the lane was lost (for the recovery turn).
+        self._clock: float = 0.0  # Controller time (sum of steps), for the command history.
+        self._history: deque = deque(maxlen=200)  # (clock, wheel, speed) of sent commands.
+        self._comp_error: Optional[float] = None
+        self._hairpin_mode: Optional[str] = None  # "hold" / "turn" while a tight corner is handled.
 
     def reset(self) -> None:
         """Reset internal PID memory (call when starting/stopping a race)."""
@@ -50,6 +71,11 @@ class PIDController:
         self._prev_error = None
         self._last_update_time = None
         self._last_frame_time = None
+        self._last_turn_wheel = 50.0
+        self._lost_sec = 0.0
+        self._clock = 0.0
+        self._history.clear()
+        self._comp_error = None
 
     def mark_frame_received(self, now: Optional[float] = None) -> None:
         """Record timestamp of the latest frame for stall detection."""
@@ -76,7 +102,155 @@ class PIDController:
             status="FAILSAFE",
         )
 
+    def _recovery_command(self, cfg: SystemConfig, dt: Optional[float], error: float) -> Optional[ControlCommand]:
+        """Keep turning hard the same way for a short time after losing the lane in a turn.
+
+        A car that turns wider than the corner loses sight of the line on the inside of the
+        turn; stopping there ends the race, while turning on brings the line back into view.
+        Returns ``None`` (normal failsafe) after ``recovery_sec`` or when the car was not turning.
+        """
+        now = time.monotonic()
+        if dt is None:
+            step = 1.0 / 30.0 if self._last_update_time is None else max(1e-3, min(0.5, now - self._last_update_time))
+        else:
+            step = max(1e-3, min(0.5, float(dt)))
+        self._last_update_time = now
+        self._lost_sec += step
+        turn = self._last_turn_wheel - 50.0 - cfg.steering_trim
+        if self._lost_sec > cfg.recovery_sec or abs(turn) < cfg.recovery_min_turn:
+            return None
+        self._integral = 0.0
+        self._prev_error = None
+        return ControlCommand(
+            wheel=100.0 if turn > 0 else 0.0,
+            speed=max(0.0, min(cfg.min_speed, cfg.max_speed)),
+            error=error,
+            status="RECOVERY",
+        )
+
     def compute(
+        self,
+        perception: PerceptionResult,
+        dt: Optional[float] = None,
+        frame_age_sec: float = 0.0,
+        enabled: bool = True,
+    ) -> ControlCommand:
+        """Compute the command for the latest frame and remember it for delay compensation."""
+        if dt is None:
+            now = time.monotonic()
+            last = getattr(self, "_clock_wall", None)
+            step = 1.0 / 30.0 if last is None else max(1e-3, min(0.5, now - last))
+            self._clock_wall = now
+        else:
+            step = max(1e-3, min(0.5, float(dt)))
+        self._clock += step
+        cmd = self._compute(perception, dt, frame_age_sec, enabled)
+        self._history.append((self._clock, cmd.wheel, cmd.speed))
+        return cmd
+
+    def _car_speed_cm_s(self, cfg: SystemConfig, speed: float) -> float:
+        if speed <= 0.0:
+            return 0.0
+        s = min(100.0, speed) / 100.0
+        return cfg.car_speed_cm_s_min + s * (cfg.car_speed_cm_s_max - cfg.car_speed_cm_s_min)
+
+    def _predicted_pose(self, cfg: SystemConfig) -> tuple:
+        """Where the car will be when a command sent now takes effect, in the frame's car pose.
+
+        The frame shows the car ``latency_sec`` before the new command can act, so the car
+        still drives that long on the commands already sent: replay them on a bicycle model.
+        """
+        x = z = th = 0.0
+        t_end = self._clock
+        t0 = t_end - cfg.latency_sec
+        hist = list(self._history)
+        radius = max(1.0, cfg.min_turn_radius_cm)
+        for i, (t, wheel, speed) in enumerate(hist):
+            a = max(t, t0)
+            b = hist[i + 1][0] if i + 1 < len(hist) else t_end
+            if b <= a:
+                continue
+            v = self._car_speed_cm_s(cfg, speed)
+            k = max(-1.0, min(1.0, (wheel - 50.0 - cfg.steering_trim) / 50.0)) / radius
+            d_th = v * k * (b - a)
+            if abs(k) < 1e-6:
+                x += v * (b - a) * math.sin(th)
+                z += v * (b - a) * math.cos(th)
+            else:
+                x += (math.cos(th) - math.cos(th + d_th)) / k
+                z += (math.sin(th + d_th) - math.sin(th)) / k
+            th += d_th
+        return x, z, th
+
+    def _compensated_error(self, cfg: SystemConfig, perception: PerceptionResult) -> Optional[float]:
+        """Pure pursuit from the predicted pose (``None`` when the path is too short for it)."""
+        if cfg.latency_sec <= 0.0 or len(perception.ground_path) < 4:
+            return None
+        x, z, th = self._predicted_pose(cfg)
+        p = np.asarray(perception.ground_path, dtype=np.float64)
+        dx, dz = p[:, 0] - x, p[:, 1] - z
+        c, s = math.cos(th), math.sin(th)
+        ahead = np.column_stack((dx * c - dz * s, dx * s + dz * c))
+        ahead = ahead[ahead[:, 1] > 0.5]
+        if len(ahead) < 4:
+            return None
+        hairpin = self._hairpin_error(cfg, ahead)
+        if hairpin is not None:
+            return hairpin
+        return self._pursuit_error(cfg, _outside_shift(ahead, cfg.wide_entry_cm))
+
+    @staticmethod
+    def _pursuit_error(cfg: SystemConfig, aim: np.ndarray) -> float:
+        axle = cfg.camera_to_axle_cm
+        r = np.hypot(aim[:, 0], aim[:, 1] + axle)
+        beyond = np.flatnonzero(r >= cfg.lookahead_cm + axle)
+        tx, tz = aim[int(beyond[0])] if beyond.size else aim[-1]
+        curvature = 2.0 * float(tx) / max(1.0, float(tx) ** 2 + (float(tz) + axle) ** 2)
+        return max(-1.0, min(1.0, curvature * cfg.min_turn_radius_cm))
+
+    def _hairpin_error(self, cfg: SystemConfig, ahead: np.ndarray) -> Optional[float]:
+        """Tight corner ahead that the car can only just make: use the whole lane.
+
+        Pure pursuit starts turning a look-ahead early and drifts to the inside, which loses
+        the room a U-turn needs. Instead hold the outer edge, parallel to the lane, and turn
+        at full lock once the corner's centre is beside the rear axle (in the predicted pose).
+        ``None`` means no tight corner in view: normal pure pursuit.
+        """
+        self._hairpin_mode = None
+        if max(cfg.hairpin_radius_cm, cfg.hairpin_radius_left_cm) <= 0.0 or len(ahead) < 8:
+            return None
+        d = np.diff(ahead, axis=0)
+        turn = np.unwrap(np.arctan2(d[:, 0], d[:, 1]))
+        turn = turn - turn[0]
+        big = np.flatnonzero(np.abs(turn) > math.radians(60.0))
+        if not big.size:
+            return None
+        sign = 1.0 if turn[big[0]] > 0 else -1.0
+        radius = cfg.hairpin_radius_cm if sign > 0 else cfg.hairpin_radius_left_cm
+        if radius <= 0.0:
+            return None  # Rule off for this side.
+        start = int(np.flatnonzero(np.abs(turn) > math.radians(15.0))[0])
+        arc = ahead[start : big[0] + 2]
+        if len(arc) < 4:
+            return None
+        A = np.column_stack((2.0 * arc[:, 0], 2.0 * arc[:, 1], np.ones(len(arc))))
+        sol = np.linalg.lstsq(A, arc[:, 0] ** 2 + arc[:, 1] ** 2, rcond=None)[0]
+        cx, cz = float(sol[0]), float(sol[1])
+        if math.sqrt(max(0.0, float(sol[2]) + cx * cx + cz * cz)) > 1.3 * radius:
+            return None  # A gentle corner: pure pursuit takes it fine.
+        if cz + cfg.camera_to_axle_cm <= cfg.hairpin_turn_in_cm:
+            self._hairpin_mode = "turn"
+            return sign
+        self._hairpin_mode = "hold"
+        pre = ahead[: max(2, start + 1)]
+        direction = pre[-1] - pre[0]
+        norm = float(np.hypot(direction[0], direction[1]))
+        direction = direction / norm if norm > 1e-6 else np.array([0.0, 1.0])
+        straight = np.vstack((pre, pre[-1] + np.outer(np.arange(0.5, 40.0, 0.5), direction)))
+        straight[:, 0] -= sign * cfg.wide_entry_cm
+        return self._pursuit_error(cfg, straight)
+
+    def _compute(
         self,
         perception: PerceptionResult,
         dt: Optional[float] = None,
@@ -112,7 +286,11 @@ class PIDController:
 
         # FR-09: Continuous lane loss check (> 15 consecutive frames by default).
         if perception.lost_frames > cfg.max_lost_frames:
+            recovery = self._recovery_command(cfg, dt, perception.error)
+            if recovery is not None:
+                return recovery
             return self.make_failsafe_command("lane_lost", error=perception.error)
+        self._lost_sec = 0.0
 
         # Wait safely before ever acquiring a first lane lock (no blind throttle).
         if not perception.has_estimate:
@@ -138,7 +316,20 @@ class PIDController:
 
         # FR-07: PID steering calculation.
         error = max(-1.0, min(1.0, float(perception.error)))
-        p_term = cfg.kp * error
+        direct = perception.steer_direct
+        if direct and perception.detected:
+            predicted = self._compensated_error(cfg, perception)
+            if predicted is not None and self._hairpin_mode == "turn":
+                error = predicted  # Full lock now, without smoothing delay.
+                self._comp_error = error
+            elif predicted is not None:
+                # Same smoothing as the uncompensated path (perception's EMA), against jitter.
+                prev = self._comp_error if self._comp_error is not None else predicted
+                error = cfg.ema_alpha * predicted + (1.0 - cfg.ema_alpha) * prev
+                self._comp_error = error
+        else:
+            self._comp_error = None
+        p_term = (cfg.ground_kp if direct else cfg.kp) * error
 
         if cfg.ki > 0.0:
             self._integral = max(
@@ -150,7 +341,7 @@ class PIDController:
             self._integral = 0.0
             i_term = 0.0
 
-        if self._prev_error is not None:
+        if self._prev_error is not None and not direct:
             d_term = cfg.kd * ((error - self._prev_error) / step_dt)
         else:
             d_term = 0.0
@@ -168,8 +359,12 @@ class PIDController:
             - cfg.curvature_speed_gain * max(0.0, perception.curvature)
         )
         speed = max(v_min, min(v_max, raw_speed))
+        if direct and perception.detected and _turn_ahead_deg(perception.ground_path) > cfg.corner_slow_deg > 0.0:
+            speed = v_min  # A corner is coming: arrive at turn speed, not at full speed.
 
         status = "MEMORY" if perception.used_memory else "RUNNING"
+        if not perception.used_memory:
+            self._last_turn_wheel = wheel
         return ControlCommand(
             wheel=wheel,
             speed=speed,

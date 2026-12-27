@@ -3,6 +3,11 @@ const DRIVE_SLIDERS = [
   { key: "kd", label: "Steering Kd (Damping)", min: 0.0, max: 1.0, step: 0.01, decimals: 2 },
   { key: "ki", label: "Steering Ki", min: 0.0, max: 0.5, step: 0.01, decimals: 2 },
   { key: "steering_trim", label: "Steering Trim (Center Offset)", min: -15, max: 15, step: 0.5, decimals: 1 },
+  { key: "lookahead_cm", label: "Look-ahead cm (black-line boards)", min: 6, max: 22, step: 0.5, decimals: 1 },
+  { key: "wide_entry_cm", label: "Wide Corner Entry cm (black-line boards)", min: 0, max: 5, step: 0.5, decimals: 1 },
+  { key: "recovery_sec", label: "Keep Turning When Line Lost (s)", min: 0, max: 5, step: 0.25, decimals: 2 },
+  { key: "latency_sec", label: "Delay Compensation (s)", min: 0, max: 1, step: 0.05, decimals: 2 },
+  { key: "ground_kp", label: "Steering Strength (black-line boards)", min: 0, max: 3, step: 0.05, decimals: 2 },
   { key: "max_speed", label: "Max Speed %", min: 0, max: 100, step: 1, decimals: 0 },
   { key: "min_speed", label: "Min Turn Speed %", min: 0, max: 100, step: 1, decimals: 0 },
   { key: "k_speed", label: "Turn Slowdown (k_speed)", min: 0, max: 100, step: 1, decimals: 0 },
@@ -178,9 +183,12 @@ function applyCarConfigToUi(ccfg) {
   if (ccfg.throttle_max_forward !== undefined) {
     el("car-max-thr").value = String(ccfg.throttle_max_forward);
     el("car-max-thr-val").textContent = String(ccfg.throttle_max_forward);
+    el("car-steer-range").value = String(ccfg.steer_max - 128);
+    el("car-steer-range-val").textContent = String(ccfg.steer_max - 128);
   }
   el("car-inv-steer").checked = Boolean(ccfg.invert_steering);
   el("car-inv-thr").checked = Boolean(ccfg.invert_throttle);
+  el("car-low-delay").checked = ccfg.low_delay_video !== false;
 }
 
 async function pushConfigUpdate(patch) {
@@ -409,8 +417,11 @@ function collectCarConfigPayload() {
     control_port: Number(el("car-port").value || 23458),
     rtsp_url: el("car-rtsp").value.trim(),
     throttle_max_forward: Number(el("car-max-thr").value || 160),
+    steer_min: 128 - Number(el("car-steer-range").value || 64),
+    steer_max: 128 + Number(el("car-steer-range").value || 64),
     invert_steering: el("car-inv-steer").checked,
     invert_throttle: el("car-inv-thr").checked,
+    low_delay_video: el("car-low-delay").checked,
   };
 }
 
@@ -479,6 +490,10 @@ function wireEvents() {
   // Save Real Car Hardware Calibration
   el("car-max-thr").addEventListener("input", (ev) => {
     el("car-max-thr-val").textContent = ev.target.value;
+  });
+
+  el("car-steer-range").addEventListener("input", (ev) => {
+    el("car-steer-range-val").textContent = ev.target.value;
   });
 
   el("save-car-cfg-btn").addEventListener("click", async () => {

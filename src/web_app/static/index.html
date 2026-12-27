@@ -122,6 +122,8 @@
                 <button class="btn btn-ghost bench-btn" data-action="right" type="button">Right &#8594;</button>
                 <button class="btn btn-ghost bench-btn" data-action="forward" type="button">&#9650; Pulse Motor</button>
                 <button class="btn btn-danger-soft bench-btn" data-action="stop" type="button">&#9632; Stop</button>
+                <button class="btn btn-ghost bench-btn" data-action="circle_left" type="button" title="Full left at Min Turn Speed for 6 s (Stop ends it)">&#10226; Circle Left</button>
+                <button class="btn btn-ghost bench-btn" data-action="circle_right" type="button" title="Full right at Min Turn Speed for 6 s (Stop ends it)">&#10227; Circle Right</button>
               </div>
             </div>
 
@@ -143,6 +145,14 @@
                 <label class="field field-wide">
                   <span>Max Forward Throttle Byte (<strong id="car-max-thr-val">160</strong> / 0xA0)</span>
                   <input type="range" id="car-max-thr" min="132" max="220" step="1" value="160" />
+                </label>
+                <label class="field field-wide">
+                  <span>Steering Range (<strong id="car-steer-range-val">90</strong>) - higher = tighter turns</span>
+                  <input type="range" id="car-steer-range" min="40" max="127" step="1" value="90" />
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="car-low-delay" checked />
+                  <span>Low-delay video (applies on Connect)</span>
                 </label>
                 <label class="check-row">
                   <input type="checkbox" id="car-inv-steer" />

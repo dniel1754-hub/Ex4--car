@@ -35,6 +35,9 @@ TRACK_PRESETS = [
     "wavy",
 ]
 
+FOAM_BOARDS = ("pink_board", "white_board")
+FOAM_BOARD_SCALE = 0.35
+
 # BGR palette closely matching the physical classroom racing mat & foam boards.
 SURROUND_BGR = (92, 84, 68)  # Dark slate-teal vinyl mat border
 PINK_BOARD_BGR = (196, 134, 244)
@@ -310,7 +313,13 @@ class Track:
         else:
             self.surround_bgr = SURROUND_BGR
 
+        # The real foam boards are ~70 x 100 cm; their presets are drawn in larger units.
+        self.board_scale = FOAM_BOARD_SCALE if name in FOAM_BOARDS else 1.0
         raw, start_anchor = _sample_preset(name, num_raw=4000)
+        if self.board_scale != 1.0:
+            raw = raw * self.board_scale
+            if start_anchor is not None:
+                start_anchor = (start_anchor[0] * self.board_scale, start_anchor[1] * self.board_scale)
 
         # Close loop for arc-length computation, then resample uniformly.
         closed = np.vstack((raw, raw[0:1]))
@@ -527,6 +536,7 @@ class Track:
     def _render_foam_board_canvas(self, ppm: float) -> np.ndarray:
         """Render the classroom pink or white foam-board tracks with black lines."""
         is_pink = self.name == "pink_board"
+        k = self.board_scale  # All markings below are written for the 1:1 layout
         canvas = np.empty((self.canvas_h, self.canvas_w, 3), dtype=np.uint8)
 
         # 1. Tiled classroom floor background (60 cm tiles)
@@ -551,14 +561,14 @@ class Track:
                 cv2.line(canvas, (0, gy), (self.canvas_w, gy), (105, 103, 100), 2)
 
         # 2. Rectangular foam board with subtle edge shadow & realistic matte foam grain
-        pad_x = self.road_half_width_m + 0.11
-        pad_y = self.road_half_width_m + 0.11
+        pad_x = self.road_half_width_m + 0.11 * k
+        pad_y = self.road_half_width_m + 0.11 * k
         bx0, by0 = self.world_to_canvas(
             float(self.points[:, 0].min()) - pad_x,
             float(self.points[:, 1].min()) - pad_y,
         )
         bx1, by1 = self.world_to_canvas(
-            float(self.points[:, 0].max()) + pad_x + 0.04,
+            float(self.points[:, 0].max()) + pad_x + 0.04 * k,
             float(self.points[:, 1].max()) + pad_y,
         )
         ix0, iy0 = max(0, int(round(bx0))), max(0, int(round(by0)))
@@ -575,7 +585,7 @@ class Track:
         canvas[iy0:iy1, ix0:ix1] = np.clip(board_roi.astype(np.int16) + grain, 0, 255).astype(np.uint8)
 
         # 3. Solid black inner & outer lane border lines
-        border_thick = max(2, int(round(0.011 * ppm)))
+        border_thick = max(2, int(round(0.011 * k * ppm)))
         for sign in (-1.0, 1.0):
             edge_world = self.points + sign * self.road_half_width_m * self.normals
             edge_px = self.world_points_to_canvas(edge_world).reshape((-1, 1, 2))
@@ -583,12 +593,12 @@ class Track:
 
         # 4. Black dashed center line (medium dashes on pink board, shorter dashes on white #1)
         center_px = self.world_points_to_canvas(self.points).reshape((-1, 1, 2))
-        dash_len = 0.068 if is_pink else 0.038
-        gap_len = 0.044 if is_pink else 0.048
+        dash_len = k * (0.068 if is_pink else 0.038)
+        gap_len = k * (0.044 if is_pink else 0.048)
         cycle = dash_len + gap_len
-        dash_thick = max(2, int(round((0.012 if is_pink else 0.013) * ppm)))
+        dash_thick = max(2, int(round((0.012 if is_pink else 0.013) * k * ppm)))
         s_pos = 0.0
-        while s_pos < self.length - 0.015:
+        while s_pos < self.length - 0.015 * k:
             s_end = min(self.length, s_pos + dash_len)
             i0 = int(np.searchsorted(self.s, s_pos))
             i1 = int(np.searchsorted(self.s, s_end))
@@ -599,12 +609,12 @@ class Track:
         # 5. Authentic board landmarks outside the lane & subtle start line at s=0
         if is_pink:
             # Red circular arrow icon in the right C-bay (matches pink_board_real.jpg)
-            ax, ay = self.world_to_canvas(1.74, 1.66)
+            ax, ay = self.world_to_canvas(1.74 * k, 1.66 * k)
             icx, icy = int(round(ax)), int(round(ay))
-            rad = int(round(0.11 * ppm))
-            cv2.line(canvas, (icx + rad, icy), (icx + int(round(0.27 * ppm)), icy), (48, 44, 52), max(4, int(0.024 * ppm)), cv2.LINE_AA)
+            rad = int(round(0.11 * k * ppm))
+            cv2.line(canvas, (icx + rad, icy), (icx + int(round(0.27 * k * ppm)), icy), (48, 44, 52), max(4, int(0.024 * k * ppm)), cv2.LINE_AA)
             cv2.circle(canvas, (icx, icy), rad, (58, 54, 195), -1, cv2.LINE_AA)
-            cv2.circle(canvas, (icx, icy), rad, MARKER_BLACK_BGR, max(2, int(0.010 * ppm)), cv2.LINE_AA)
+            cv2.circle(canvas, (icx, icy), rad, MARKER_BLACK_BGR, max(2, int(0.010 * k * ppm)), cv2.LINE_AA)
             cv2.circle(canvas, (icx, icy), int(rad * 0.68), (225, 222, 232), -1, cv2.LINE_AA)
             arrow_pts = np.array(
                 [
@@ -625,17 +635,17 @@ class Track:
             n0 = self.normals[0]
             p_l = tuple(int(round(v)) for v in self.world_to_canvas(*(c0 - self.road_half_width_m * n0)))
             p_r = tuple(int(round(v)) for v in self.world_to_canvas(*(c0 + self.road_half_width_m * n0)))
-            cv2.line(canvas, p_l, p_r, START_BLUE_BGR, max(2, int(0.008 * ppm)), cv2.LINE_AA)
+            cv2.line(canvas, p_l, p_r, START_BLUE_BGR, max(2, int(0.008 * k * ppm)), cv2.LINE_AA)
 
-            tx, ty = self.world_to_canvas(1.66, 1.38)
+            tx, ty = self.world_to_canvas(1.66 * k, 1.38 * k)
             cv2.putText(
                 canvas,
                 "#1",
                 (int(round(tx)), int(round(ty))),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.0095 * ppm,
+                0.0095 * k * ppm,
                 MARKER_BLACK_BGR,
-                max(3, int(round(0.016 * ppm))),
+                max(3, int(round(0.016 * k * ppm))),
                 cv2.LINE_AA,
             )
 

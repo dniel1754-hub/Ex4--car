@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from src.simulator.car_model import CarState, KinematicCar
 from src.simulator.camera import FPVCamera
-from src.simulator.track import TRACK_PRESETS, Track
+from src.simulator.track import FOAM_BOARDS, TRACK_PRESETS, Track
 
 
 @dataclass
@@ -38,6 +38,39 @@ class SimConfig:
     seed: int = 0
 
 
+def real_board_config(base: SimConfig) -> SimConfig:
+    """Real foam-board race with the class car as measured on 23.12.2026.
+
+    12 cm lane, 6.5 cm car (4 cm wheelbase), lens 3.25 cm above the floor, about 12 cm
+    turning radius at full right lock (``max_steer_deg``; full left is wider on the real car)
+    and about 0.55 s from a command until its effect shows in the video (``latency_frames``).
+    """
+    return replace(
+        base,
+        wheelbase_m=0.04,
+        cam_height_m=0.0325,
+        max_steer_deg=18.0,
+        max_speed_mps=REAL_CAR_SPEED_CM_S[1] / 100.0,
+        latency_frames=16,
+        road_half_width_m=0.06,
+        px_per_m=800,
+        departure_threshold_m=0.045,
+        respawn_threshold_m=0.12,
+    )
+
+
+# Real car speed (cm/s) at Speed 1% and 100%: it never crawls slower than about 10 cm/s.
+REAL_CAR_SPEED_CM_S = (10.0, 17.0)
+
+
+def _real_car_speed(speed: float) -> float:
+    """Speed % for the linear sim car that gives the real car's speed at ``speed`` %."""
+    if speed <= 0.0:
+        return 0.0
+    lo, hi = REAL_CAR_SPEED_CM_S
+    return 100.0 * (lo + min(100.0, speed) / 100.0 * (hi - lo)) / hi
+
+
 class FPVSimulator:
     """Lightweight FPV racing-mat simulator with exact lap and CTE telemetry."""
 
@@ -48,6 +81,8 @@ class FPVSimulator:
         config: Optional[SimConfig] = None,
     ) -> None:
         self.config = config if config is not None else SimConfig()
+        if track in FOAM_BOARDS:
+            self.config = real_board_config(self.config)
         self.dt = 1.0 / max(1.0, float(self.config.fps))
 
         self.track = Track(
@@ -66,6 +101,9 @@ class FPVSimulator:
             speed_tau_s=self.config.speed_tau_s,
             latency_frames=self.config.latency_frames,
         )
+        if track in FOAM_BOARDS:
+            linear_step = self.car.step
+            self.car.step = lambda state, wheel, speed, dt: linear_step(state, wheel, _real_car_speed(speed), dt)
         self.camera = FPVCamera(
             width=self.config.width,
             height=self.config.height,

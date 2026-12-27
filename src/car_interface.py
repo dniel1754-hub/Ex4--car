@@ -11,9 +11,10 @@ import socket
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -29,6 +30,18 @@ THROTTLE_BYTE_OFFSET = 10
 CHECKSUM_BYTE_OFFSET = 14
 CHECKSUM_INPUT_OFFSETS = (9, 10, 11)
 CENTER_BYTE = 0x80
+VIDEO_GAP_SEC = 0.5  # Longer pauses between frames are counted as video gaps.
+VIDEO_REOPEN_SEC = 2.0  # Reopen the stream after this long without a frame.
+VIDEO_RETRY_SEC = 1.0  # Pause between reopen attempts.
+VIDEO_OPEN_TIMEOUT_MS = 5000
+VIDEO_READ_TIMEOUT_MS = 2000
+
+# Low-delay video. FFmpeg decodes with one thread per CPU by default, and frame threading holds
+# back one frame per extra thread (11 frames = ~0.44 s on a 12-thread PC). 4 threads hold back 3.
+# One thread was too slow on 27.12.2026: the car's stream came at ~7 instead of ~25 frames/s.
+LOW_DELAY_DECODER_THREADS = 4
+LOW_DELAY_MIN_FPS = 15.0  # Below this in the first seconds, reopen with FFmpeg's defaults.
+LOW_DELAY_CHECK_SEC = 3.0
 
 
 @dataclass
@@ -38,15 +51,28 @@ class RealCarConfig:
     car_ip: str = "172.16.11.1"
     control_port: int = 23458
     rtsp_url: str = "rtsp://172.16.11.1/live/ch00_1"
-    steer_min: int = 0x40
-    steer_max: int = 0xC0
+    # +/-90 around the centre: turns tighter than the starter +/-64; +/-127 gave no further gain.
+    steer_min: int = 38
+    steer_max: int = 218
     throttle_stop: int = 0x80
     throttle_max_forward: int = 0xA0
+    # Measured on the real car: below ~142 the motor only crawls, so Speed 1..100%
+    # is spread over throttle_min_forward..throttle_max_forward.
+    throttle_min_forward: int = 0x8E
+    # Tightest circle measured with the starter steering range (128 +/- 64).
+    turn_radius_cm: float = 19.0  # Full lock at +/-64, from the 23.12.2026 drives (3.25 cm camera).
     invert_steering: bool = False
     invert_throttle: bool = False
     heartbeat_hz: float = 20.0
     command_timeout_s: float = 0.50
+    low_delay_video: bool = True  # Single-thread, unbuffered decoding (falls back if refused).
     frame_size: Tuple[int, int] = (640, 360)
+
+    def effective_turn_radius_cm(self) -> float:
+        """Estimated tightest radius for the configured steering range."""
+        span = max(1, min(self.steer_max - CENTER_BYTE, CENTER_BYTE - self.steer_min))
+        # The wheels stop at about +/-90: a wider range turns no tighter.
+        return self.turn_radius_cm * 64.0 / min(span, 90)
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serializable snapshot of car hardware calibration."""
@@ -63,17 +89,23 @@ class RealCarConfig:
         if "rtsp_url" in kwargs and kwargs["rtsp_url"]:
             self.rtsp_url = str(kwargs["rtsp_url"]).strip()
         if "steer_min" in kwargs and kwargs["steer_min"] is not None:
-            self.steer_min = _clamp_byte(int(kwargs["steer_min"]), 0x10, 0x7F)
+            self.steer_min = _clamp_byte(int(kwargs["steer_min"]), 0x01, 0x7F)
         if "steer_max" in kwargs and kwargs["steer_max"] is not None:
-            self.steer_max = _clamp_byte(int(kwargs["steer_max"]), 0x81, 0xF0)
+            self.steer_max = _clamp_byte(int(kwargs["steer_max"]), 0x81, 0xFF)
         if "throttle_stop" in kwargs and kwargs["throttle_stop"] is not None:
             self.throttle_stop = _clamp_byte(int(kwargs["throttle_stop"]), 0x40, 0xC0)
         if "throttle_max_forward" in kwargs and kwargs["throttle_max_forward"] is not None:
             self.throttle_max_forward = _clamp_byte(int(kwargs["throttle_max_forward"]), 0x80, 0xFF)
+        if "throttle_min_forward" in kwargs and kwargs["throttle_min_forward"] is not None:
+            self.throttle_min_forward = _clamp_byte(int(kwargs["throttle_min_forward"]), 0x80, 0xFF)
+        if "turn_radius_cm" in kwargs and kwargs["turn_radius_cm"] is not None:
+            self.turn_radius_cm = max(4.0, min(60.0, float(kwargs["turn_radius_cm"])))
         if "invert_steering" in kwargs and kwargs["invert_steering"] is not None:
             self.invert_steering = bool(kwargs["invert_steering"])
         if "invert_throttle" in kwargs and kwargs["invert_throttle"] is not None:
             self.invert_throttle = bool(kwargs["invert_throttle"])
+        if "low_delay_video" in kwargs and kwargs["low_delay_video"] is not None:
+            self.low_delay_video = bool(kwargs["low_delay_video"])
         return self.to_dict()
 
 
@@ -113,8 +145,9 @@ def wheel_to_steering_byte(wheel: float, cfg: RealCarConfig) -> int:
 def speed_to_throttle_byte(speed: float, cfg: RealCarConfig) -> int:
     """Map forward-only ``Speed [0..100]`` to car throttle byte (no reverse)."""
     s = max(0.0, min(100.0, float(speed))) / 100.0
-    span = max(0, cfg.throttle_max_forward - cfg.throttle_stop)
-    offset = int(round(s * span))
+    top = max(0, cfg.throttle_max_forward - cfg.throttle_stop)
+    base = max(0, min(top, cfg.throttle_min_forward - cfg.throttle_stop))
+    offset = int(round(base + s * (top - base))) if s > 0.0 else 0
     raw = (cfg.throttle_stop - offset) if cfg.invert_throttle else (cfg.throttle_stop + offset)
     return _clamp_byte(raw, 0, 255)
 
@@ -244,7 +277,6 @@ class RealRCCarSource(FrameSource):
         self.fps = 30.0
         self.is_live = True
 
-        self._cap: Optional[cv2.VideoCapture] = None
         self._sock: Optional[socket.socket] = None
         self._stop_event = threading.Event()
         self._reader_thread: Optional[threading.Thread] = None
@@ -254,16 +286,42 @@ class RealRCCarSource(FrameSource):
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_frame_ts: float = 0.0
         self._last_read_ts: float = 0.0
+        self._gaps: Deque[Tuple[float, float]] = deque(maxlen=1000)  # (end time, duration)
+        self._low_delay_refused = False
+        self.video_mode = "normal"  # "low_delay" or "normal": how the stream was last opened.
+        self._reconnects: Deque[float] = deque(maxlen=1000)
 
         self._cmd_lock = threading.Lock()
         self._steer_byte: int = CENTER_BYTE
         self._throttle_byte: int = self.car_config.throttle_stop
         self._last_cmd_ts: float = 0.0
 
+    def _use_low_delay(self) -> bool:
+        return bool(self.car_config.low_delay_video) and not self._low_delay_refused
+
+    def _open_capture(self) -> cv2.VideoCapture:
+        params = [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, VIDEO_OPEN_TIMEOUT_MS,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, VIDEO_READ_TIMEOUT_MS,
+        ]
+        low_delay = self._use_low_delay()
+        if low_delay:
+            params += [cv2.CAP_PROP_N_THREADS, LOW_DELAY_DECODER_THREADS]
+        cap = cv2.VideoCapture(self.car_config.rtsp_url, cv2.CAP_FFMPEG, params)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.video_mode = "low_delay" if low_delay else "normal"
+        return cap
+
     def open(self) -> None:
         cfg = self.car_config
-        cap = cv2.VideoCapture(cfg.rtsp_url)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap = self._open_capture()
+        if self.video_mode == "low_delay":
+            ok, first = cap.read() if cap.isOpened() else (False, None)
+            if not ok or first is None:
+                # The car's stream refused the low-delay options: use FFmpeg's defaults.
+                cap.release()
+                self._low_delay_refused = True
+                cap = self._open_capture()
         if not cap.isOpened():
             cap.release()
             raise RuntimeError(
@@ -275,9 +333,8 @@ class RealRCCarSource(FrameSource):
 
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         self.fps = raw_fps if 5.0 <= raw_fps <= 120.0 else 30.0
-        self._cap = cap
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._stop_event.clear()
+        self._stop_event = threading.Event()  # A slow old reader keeps its own, set event.
 
         with self._cmd_lock:
             self._steer_byte = CENTER_BYTE
@@ -285,7 +342,7 @@ class RealRCCarSource(FrameSource):
             self._last_cmd_ts = time.monotonic()
 
         self._reader_thread = threading.Thread(
-            target=self._reader_loop, name="rc-rtsp-reader", daemon=True
+            target=self._reader_loop, args=(cap, self._stop_event), name="rc-rtsp-reader", daemon=True
         )
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop, name="rc-udp-heartbeat", daemon=True
@@ -293,19 +350,71 @@ class RealRCCarSource(FrameSource):
         self._reader_thread.start()
         self._heartbeat_thread.start()
 
-    def _reader_loop(self) -> None:
+    def _reader_loop(self, cap: cv2.VideoCapture, stop: threading.Event) -> None:
+        """Keep the newest frame; reopen a dead stream. This thread owns and releases ``cap``."""
         w, h = self.car_config.frame_size
-        while not self._stop_event.is_set() and self._cap is not None:
-            ok, frame = self._cap.read()
+        last_ok = opened_at = time.monotonic()
+        frames_since_open = 0
+        while not stop.is_set():
+            if self.video_mode == "low_delay" and time.monotonic() - opened_at >= LOW_DELAY_CHECK_SEC:
+                if frames_since_open / (time.monotonic() - opened_at) < LOW_DELAY_MIN_FPS:
+                    # Too few threads for this stream: fall back to FFmpeg's default decoding.
+                    self._low_delay_refused = True
+                    cap.release()
+                    cap = self._open_capture()
+                    last_ok = opened_at = time.monotonic()
+                    frames_since_open = 0
+                    with self._frame_lock:
+                        self._reconnects.append(last_ok)
+                    continue
+                opened_at = float("inf")  # Checked once: the frame rate is fine.
+            ok, frame = cap.read()
             if not ok or frame is None:
-                time.sleep(0.01)
+                if time.monotonic() - last_ok < VIDEO_REOPEN_SEC:
+                    stop.wait(0.01)
+                    continue
+                cap.release()
+                if stop.wait(VIDEO_RETRY_SEC):
+                    break
+                cap = self._open_capture()
+                opened_at, frames_since_open = time.monotonic(), 0
+                if cap.isOpened():
+                    last_ok = time.monotonic()  # Give the new stream time to deliver.
+                    with self._frame_lock:
+                        self._reconnects.append(last_ok)
                 continue
             if frame.shape[1] != w or frame.shape[0] != h:
                 frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
-            now = time.monotonic()
+            now = last_ok = time.monotonic()
+            frames_since_open += 1
             with self._frame_lock:
+                if self._latest_frame is not None and now - self._latest_frame_ts > VIDEO_GAP_SEC:
+                    self._gaps.append((now, now - self._latest_frame_ts))
                 self._latest_frame = frame
                 self._latest_frame_ts = now
+        cap.release()
+
+    def video_stats(self, since: float = 0.0) -> Dict[str, Any]:
+        """Video gaps and reconnects after monotonic time ``since`` (an ongoing gap counts too)."""
+        now = time.monotonic()
+        with self._frame_lock:
+            gaps = [(end, dur) for end, dur in self._gaps if end >= since]
+            if self._latest_frame is not None and now - self._latest_frame_ts > VIDEO_GAP_SEC:
+                gaps.append((now, now - self._latest_frame_ts))
+            reconnects = sum(1 for t in self._reconnects if t >= since)
+        return {
+            "mode": self.video_mode,
+            "gap_count": len(gaps),
+            "longest_gap_sec": round(max((dur for _, dur in gaps), default=0.0), 2),
+            "reconnects": reconnects,
+            "gaps": [
+                {"end_sec": round(end - since, 2), "duration_sec": round(dur, 2)} for end, dur in gaps
+            ],
+        }
+
+    def telemetry(self) -> Dict[str, Any]:
+        stats = self.video_stats()
+        return {key: stats[key] for key in ("mode", "gap_count", "longest_gap_sec", "reconnects")}
 
     def _heartbeat_loop(self) -> None:
         cfg = self.car_config
@@ -375,9 +484,6 @@ class RealRCCarSource(FrameSource):
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.join(timeout=1.5)
             self._heartbeat_thread = None
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
         if self._sock is not None:
             try:
                 self._sock.close()

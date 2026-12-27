@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 from src.config import SystemConfig
+from src.ground_lane import GroundLaneTracker
 
 # Standard BGR colors used in overlays.
 COLOR_YELLOW = (0, 255, 255)
@@ -42,6 +43,8 @@ class PerceptionResult:
     poly_coeffs: Optional[Tuple[float, float, float]] = None  # x = a*yn^2 + b*yn + c
     curvature: float = 0.0
     lost_frames: int = 0
+    steer_direct: bool = False  # error is already a steering fraction (bird's-eye tracker)
+    ground_path: List[Tuple[float, float]] = field(default_factory=list)  # Lane centre, cm (x right, z ahead)
     source_cue: str = "none"  # "white_center" | "curb_midpoint" | "dark_center" | "border_midpoint" | "memory" | "none"
     active_line_mode: str = "white"  # Resolved mode: "white" | "dark"
     confidence: float = 0.0
@@ -74,6 +77,8 @@ class LaneDetector:
         self._last_frame_width: Optional[int] = None
         self._last_top_y_norm: float = 0.0
         self.lost_frames: int = 0
+        self._ground = GroundLaneTracker()
+        self._ground_last: Optional[PerceptionResult] = None
         self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
     def reset(self) -> None:
@@ -82,6 +87,8 @@ class LaneDetector:
         self._last_frame_width = None
         self._last_top_y_norm = 0.0
         self.lost_frames = 0
+        self._ground.reset()
+        self._ground_last = None
 
     def process(self, frame: np.ndarray) -> PerceptionResult:
         """Detect the lane center in a single BGR video frame."""
@@ -153,6 +160,8 @@ class LaneDetector:
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
         active_mode = self._resolve_line_mode(hsv, roi_h, w, cfg)
+        if cfg.use_ground_tracker and (active_mode == "dark" or cfg.ground_white):
+            return self._process_ground(frame, cfg, (roi_top, roi_bottom), bright=active_mode == "white")
         if active_mode == "dark":
             dark_mask = self._build_dark_mask(hsv, roi_h, w, cfg)
             dash_mask, border_mask = self._split_dark_dashes_and_borders(dark_mask, roi_h, w)
@@ -264,6 +273,54 @@ class LaneDetector:
             processing_ms=0.0,
             debug_mask=debug_vis_mask if cfg.draw_debug else None,
         )
+
+    def _process_ground(
+        self, frame: np.ndarray, cfg: SystemConfig, roi_bounds: Tuple[int, int], bright: bool = False
+    ) -> PerceptionResult:
+        """Follow the dashes on the floor plane (see ground_lane.py): black lines on the boards,
+        or white lines on the race mat when ``bright``."""
+        mode = "white" if bright else "dark"
+        path = self._ground.process(frame, cfg, bright=bright)
+        if path is None:
+            self.lost_frames += 1
+            last = self._ground_last
+            return PerceptionResult(
+                detected=False,
+                used_memory=last is not None,
+                has_estimate=last is not None,
+                error=last.error if last is not None else 0.0,
+                target_point=last.target_point if last is not None else None,
+                lane_points=list(last.lane_points) if last is not None else [],
+                lost_frames=self.lost_frames,
+                steer_direct=True,
+                source_cue="memory" if last is not None else "none",
+                active_line_mode=mode,
+                roi_bounds=roi_bounds,
+            )
+
+        self.lost_frames = 0
+        h, w = frame.shape[:2]
+        steer = float(np.clip(path.curvature * cfg.min_turn_radius_cm, -1.0, 1.0))
+        if self._ground_last is not None:
+            steer = cfg.ema_alpha * steer + (1.0 - cfg.ema_alpha) * self._ground_last.error
+        points = [self._ground.to_image(x, z) for x, z in path.points]
+        result = PerceptionResult(
+            detected=True,
+            used_memory=False,
+            has_estimate=True,
+            error=steer,
+            target_point=self._ground.to_image(*path.target),
+            lane_points=[(max(0, min(w - 1, px)), max(0, min(h - 1, py))) for px, py in points],
+            lost_frames=0,
+            steer_direct=True,
+            source_cue="border_midpoint" if path.from_border else f"{mode}_center",
+            active_line_mode=mode,
+            confidence=0.4 if path.from_border else min(1.0, path.dashes / 3.0),
+            roi_bounds=roi_bounds,
+            ground_path=[(float(x), float(z)) for x, z in path.points],
+        )
+        self._ground_last = replace(result, ground_path=[])
+        return result
 
     @staticmethod
     def _resolve_line_mode(hsv: np.ndarray, roi_h: int, frame_w: int, cfg: SystemConfig) -> str:

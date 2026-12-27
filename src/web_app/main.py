@@ -60,6 +60,9 @@ def _build_initial_source():
 def create_app(config: Optional[SystemConfig] = None) -> FastAPI:
     """Create and configure the FastAPI smartphone dashboard application."""
     cfg = config if config is not None else SystemConfig()
+    if config is None and os.environ.get("RC_LINE_MODE"):
+        # start-car-white.cmd: the white-line race mat instead of the black-line board.
+        cfg.update(line_mode=os.environ["RC_LINE_MODE"])
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:

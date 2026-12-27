@@ -37,6 +37,16 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
     "lookahead_ratio": (0.05, 0.95),
     "target_offset": (-0.80, 0.80),
     "proc_width": (160, 1920),
+    "ground_contrast": (0.10, 0.60),
+    "cam_hfov_deg": (60.0, 140.0),
+    "cam_height_cm": (2.0, 12.0),
+    "cam_horizon_ratio": (0.35, 0.65),
+    "camera_to_axle_cm": (0.0, 10.0),
+    "lookahead_cm": (6.0, 22.0),
+    "mat_scale": (1.0, 3.0),
+    "wide_entry_cm": (0.0, 5.0),
+    "min_turn_radius_cm": (4.0, 60.0),
+    "ground_kp": (0.0, 4.0),
     "poly_min_points_quad": (3, 12),
     "kp": (0.0, 5.0),
     "ki": (0.0, 2.0),
@@ -49,6 +59,15 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
     "curvature_speed_gain": (0.0, 100.0),
     "max_lost_frames": (1, 150),
     "max_feed_stall_sec": (0.1, 5.0),
+    "recovery_sec": (0.0, 5.0),
+    "corner_slow_deg": (0.0, 180.0),
+    "hairpin_radius_cm": (0.0, 40.0),
+    "hairpin_turn_in_cm": (-10.0, 15.0),
+    "hairpin_radius_left_cm": (0.0, 40.0),
+    "latency_sec": (0.0, 1.5),
+    "car_speed_cm_s_min": (0.0, 100.0),
+    "car_speed_cm_s_max": (0.0, 100.0),
+    "recovery_min_turn": (0.0, 50.0),
     "failsafe_wheel": (0.0, 100.0),
     "failsafe_speed": (0.0, 100.0),
     "race_duration_sec": (5.0, 600.0),
@@ -75,6 +94,8 @@ _INT_FIELDS = {
 }
 
 _BOOL_FIELDS = {
+    "use_ground_tracker",
+    "ground_white",
     "exclude_red_curbs",
     "use_curb_fallback",
     "draw_debug",
@@ -135,6 +156,23 @@ class SystemConfig:
     target_offset: float = 0.0
     proc_width: int = 640
 
+    # --- Bird's-eye tracker for black-line boards (src/ground_lane.py) ---
+    use_ground_tracker: bool = True
+    ground_contrast: float = 0.28
+    cam_hfov_deg: float = 108.0
+    cam_height_cm: float = 3.25  # Lens centre above the floor, measured 2.5-4 cm on the class car.
+    cam_horizon_ratio: float = 0.53
+    camera_to_axle_cm: float = 3.0
+    wide_entry_cm: float = 3.0  # Shift toward the outside of the lane before sharp corners.
+    lookahead_cm: float = 13.0
+    # Tightest circle the car can drive at Wheel = 0% / 100%.
+    min_turn_radius_cm: float = 11.0
+    ground_kp: float = 1.0
+    # White-line race mat: follow its white dashes with the same bird's-eye tracker, sized
+    # mat_scale times the foam boards (estimated from the class photo: ~24 cm road, ~5 cm dashes).
+    ground_white: bool = False
+    mat_scale: float = 2.0
+
     # --- Controller: PID Steering (FR-07) ---
     # Wheel = clip(50 + trim + u(t) * 50, 0, 100); 50 = straight, >50 = right.
     kp: float = 1.05
@@ -156,6 +194,29 @@ class SystemConfig:
     max_feed_stall_sec: float = 0.50
     failsafe_wheel: float = 50.0
     failsafe_speed: float = 0.0
+    # Lane lost in a turn: keep full lock the same way this long before the failsafe stop
+    # (only when the last steering was at least ``recovery_min_turn`` % off centre).
+    recovery_sec: float = 2.0
+    # Drop to min_speed while the visible lane turns more than this ahead (0 = off): with
+    # Max Speed 100 the car reached a corner at full speed and left the board (27.12.2026).
+    corner_slow_deg: float = 45.0
+    # Tight corners: the car's real turning radius (measured 10.7 cm from above, 27.12.2026;
+    # 0 turns the rule off) and how far the corner's centre may still be ahead of the rear
+    # axle when full lock starts. Off by default: on a copy of the 27.12 board it crossed the
+    # lines as often as without it (3 noise seeds each) and drove slower.
+    hairpin_radius_cm: float = 0.0
+    hairpin_turn_in_cm: float = 2.0
+    # Left: 0 = rule off. The car turns ~15 cm to the left, too wide for U-turns, and cutting
+    # 90 deg left corners works better (simulated on the 27.12 board).
+    hairpin_radius_left_cm: float = 0.0
+    # Delay compensation (black-line boards): steer from where the car will be when the
+    # command acts. Measured 23.12.2026: ~0.55 s from command to the turn showing in the video;
+    # compensating 0.3 s of it was steadiest in simulation at both 7 and 12 cm/s.
+    latency_sec: float = 0.30
+    # Real car speed for Speed 1%..100% (measured 23.12.2026: ~11 cm/s at 36%, ~16 cm/s near 100%).
+    car_speed_cm_s_min: float = 10.0
+    car_speed_cm_s_max: float = 17.0
+    recovery_min_turn: float = 20.0
 
     # --- Overlay, Race & Recording (FR-05, FR-14) ---
     race_duration_sec: float = 60.0
