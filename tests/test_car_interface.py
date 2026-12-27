@@ -51,7 +51,8 @@ def test_wheel_and_speed_byte_mapping() -> None:
 
     assert speed_to_throttle_byte(0.0, cfg) == cfg.throttle_stop
     assert speed_to_throttle_byte(100.0, cfg) == cfg.throttle_max_forward
-    assert speed_to_throttle_byte(-25.0, cfg) == cfg.throttle_stop
+    assert speed_to_throttle_byte(-25.0, cfg) < cfg.throttle_stop  # Reverse (3-point-turn backup).
+    assert speed_to_throttle_byte(-0.0, cfg) == cfg.throttle_stop
 
 
 def test_video_file_source_reads_and_loops(tmp_path: Path) -> None:

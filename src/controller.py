@@ -28,7 +28,7 @@ class ControlCommand:
     """Single-frame autonomous driving command and telemetry snapshot."""
 
     wheel: float  # [0.0, 100.0] — 50.0 = straight, >50.0 = right, <50.0 = left
-    speed: float  # [0.0, 100.0] — forward only (no reverse)
+    speed: float  # [-100.0, 100.0] — below 0 only while backing up (BACKUP status)
     error: float  # Normalized Cross-Track Error in [-1.0, 1.0]
     raw_steering: float = 0.0  # Unclipped PID output u(t)
     p_term: float = 0.0
@@ -64,6 +64,11 @@ class PIDController:
         self._history: deque = deque(maxlen=200)  # (clock, wheel, speed) of sent commands.
         self._comp_error: Optional[float] = None
         self._hairpin_mode: Optional[str] = None  # "hold" / "turn" while a tight corner is handled.
+        self._backup_t: Optional[float] = None  # Time into a 3-point-turn backup, None when off.
+        self._backup_dir = 0.0  # +1: the car was turning right when it backed up.
+        self._backup_need = 0  # Frames in a row the path needed a tighter turn than full lock.
+        self._backup_cool = 0.0  # Seconds left before another backup may start.
+        self._backup_on_loss = 0  # Backups since the lane was lost (BACKUP_LOSS_TRIES at most).
 
     def reset(self) -> None:
         """Reset internal PID memory (call when starting/stopping a race)."""
@@ -76,6 +81,10 @@ class PIDController:
         self._clock = 0.0
         self._history.clear()
         self._comp_error = None
+        self._backup_t = None
+        self._backup_need = 0
+        self._backup_cool = 0.0
+        self._backup_on_loss = 0
 
     def mark_frame_received(self, now: Optional[float] = None) -> None:
         """Record timestamp of the latest frame for stall detection."""
@@ -144,9 +153,75 @@ class PIDController:
         else:
             step = max(1e-3, min(0.5, float(dt)))
         self._clock += step
-        cmd = self._compute(perception, dt, frame_age_sec, enabled)
+        cmd = self._backup_command(perception, step, frame_age_sec, enabled)
+        if cmd is None:
+            cmd = self._compute(perception, dt, frame_age_sec, enabled)
         self._history.append((self._clock, cmd.wheel, cmd.speed))
         return cmd
+
+    # --- 3-point turn ----------------------------------------------------------
+    BACKUP_BRAKE_SEC = 0.15  # Stop before and after reversing (motor and steering settle).
+    BACKUP_LOSS_TRIES = 3  # A lost lane stopped the car for good on 27.12; retry this often.
+
+    def _needs_backup(self, cfg: SystemConfig, perception: PerceptionResult) -> bool:
+        """True when the car, already at full lock, cannot make the turn ahead going forward."""
+        last_turn = self._last_turn_wheel - 50.0 - cfg.steering_trim
+        if abs(last_turn) < 40.0:
+            self._backup_need = 0
+            return False
+        if not perception.detected:
+            # Lane lost while turning at full lock: the car ran wide of the corner.
+            self._backup_need = 0
+            # Back up and retry a few times before the failsafe stops the car for good.
+            if perception.lost_frames >= 4 and self._backup_on_loss < self.BACKUP_LOSS_TRIES:
+                self._backup_on_loss += 1
+                return True
+            return False
+        self._backup_on_loss = 0
+        path = perception.ground_path
+        if not perception.steer_direct or len(path) < 2:
+            self._backup_need = 0
+            return False
+        pts = np.asarray(path, dtype=np.float64)
+        # Centre of the tightest circle the car can drive, beside the rear axle.
+        side = 1.0 if last_turn > 0 else -1.0
+        radius = cfg.min_turn_radius_cm if side > 0 else cfg.turn_radius_left_cm
+        dist = np.hypot(pts[:, 0] - side * radius, pts[:, 1] + cfg.camera_to_axle_cm)
+        # The lane passes inside that circle: going forward the car cannot stay on it.
+        inside = float(np.min(dist)) < radius * cfg.backup_ratio
+        self._backup_need = self._backup_need + 1 if inside else 0
+        return self._backup_need >= 3
+
+    def _backup_command(self, perception: PerceptionResult, step: float, frame_age_sec: float,
+                        enabled: bool) -> Optional[ControlCommand]:
+        """Drive a 3-point-turn backup when one is due; ``None`` means normal driving."""
+        cfg = self.config.snapshot()
+        self._backup_cool = max(0.0, self._backup_cool - step)
+        if cfg.backup_sec <= 0.0 or not enabled or frame_age_sec > cfg.max_feed_stall_sec:
+            self._backup_t = None
+            return None
+        if self._backup_t is None:
+            if self._backup_cool > 0.0 or not self._needs_backup(cfg, perception):
+                return None
+            self._backup_t = 0.0
+            self._backup_dir = 1.0 if self._last_turn_wheel - 50.0 - cfg.steering_trim > 0 else -1.0
+        else:
+            self._backup_t += step
+        t, brake, d = self._backup_t, self.BACKUP_BRAKE_SEC, self._backup_dir
+        lock = 100.0 if d > 0 else 0.0
+        if t < brake:
+            wheel, speed = 100.0 - lock, 0.0  # Stop, and turn the wheels the other way.
+        elif t < brake + cfg.backup_sec:
+            wheel, speed = 100.0 - lock, -cfg.backup_speed
+        elif t < 2.0 * brake + cfg.backup_sec:
+            wheel, speed = lock, 0.0
+        else:
+            self._backup_t, self._backup_need = None, 0
+            self._backup_cool = 1.0
+            self._lost_sec = 0.0
+            self._integral, self._prev_error, self._comp_error = 0.0, None, None
+            return None
+        return ControlCommand(wheel=wheel, speed=speed, error=perception.error, status="BACKUP")
 
     def _car_speed_cm_s(self, cfg: SystemConfig, speed: float) -> float:
         if speed <= 0.0:

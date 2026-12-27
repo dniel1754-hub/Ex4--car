@@ -295,6 +295,7 @@ async function loadInitialData() {
 
 function updateStatusUi(st) {
   isRunning = Boolean(st.running);
+  if (st.version) el("version-chip").textContent = `v${st.version}`;
   recordEnabled = Boolean(st.record_enabled);
 
   const srcName = st.source || "unknown";

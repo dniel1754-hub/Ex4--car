@@ -60,6 +60,10 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[float, float]] = {
     "max_lost_frames": (1, 150),
     "max_feed_stall_sec": (0.1, 5.0),
     "recovery_sec": (0.0, 5.0),
+    "backup_sec": (0.0, 2.0),
+    "backup_speed": (0.0, 100.0),
+    "backup_ratio": (0.5, 1.5),
+    "turn_radius_left_cm": (4.0, 60.0),
     "corner_slow_deg": (0.0, 180.0),
     "hairpin_radius_cm": (0.0, 40.0),
     "hairpin_turn_in_cm": (-10.0, 15.0),
@@ -197,6 +201,15 @@ class SystemConfig:
     # Lane lost in a turn: keep full lock the same way this long before the failsafe stop
     # (only when the last steering was at least ``recovery_min_turn`` % off centre).
     recovery_sec: float = 2.0
+    # Hairpins tighter than the car can turn (class board, 27.12.2026): back up with the
+    # wheels the other way for ``backup_sec`` at ``backup_speed`` % reverse, then go on
+    # (a 3-point turn). 0 = off. It starts when, with the wheel already at full lock, the
+    # lane passes inside the car's tightest turning circle (radius times ``backup_ratio``),
+    # or when the lane is lost at full lock.
+    backup_sec: float = 0.0
+    backup_speed: float = 100.0  # 60% barely moved the real car backwards (27.12.2026).
+    backup_ratio: float = 1.0
+    turn_radius_left_cm: float = 15.0  # Measured 27.12.2026 (right: min_turn_radius_cm).
     # Drop to min_speed while the visible lane turns more than this ahead (0 = off): with
     # Max Speed 100 the car reached a corner at full speed and left the board (27.12.2026).
     corner_slow_deg: float = 45.0

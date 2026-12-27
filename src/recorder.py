@@ -176,7 +176,7 @@ class RaceRecorder:
             idx = self._frame_count
             ts = (idx / self.fps) if timestamp_sec is None else max(0.0, float(timestamp_sec))
             wheel_clamped = max(0.0, min(100.0, float(wheel)))
-            speed_clamped = max(0.0, min(100.0, float(speed)))
+            speed_clamped = max(-100.0, min(100.0, float(speed)))  # Below 0: 3-point-turn reverse.
 
             self._orig_writer.write(orig)
             self._over_writer.write(over)

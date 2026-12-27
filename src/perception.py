@@ -17,6 +17,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+from src.version import VERSION
 from src.config import SystemConfig
 from src.ground_lane import GroundLaneTracker
 
@@ -866,6 +867,7 @@ def draw_overlay(
     meta_parts = [f"{perception.processing_ms:.1f}ms"]
     if fps is not None and fps > 0:
         meta_parts.append(f"{fps:.0f} FPS")
+        meta_parts.append(f"v{VERSION}")
     meta_text = " | ".join(meta_parts)
     (mw, _), _ = cv2.getTextSize(meta_text, font, 0.5 * scale, 1)
     _draw_pill(out, meta_text, (max(10, w - mw - int(26 * scale)), 10), (45, 45, 45), scale * 0.50)

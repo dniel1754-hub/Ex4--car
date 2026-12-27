@@ -47,7 +47,7 @@ class KinematicCar:
         """Advance car state by ``dt`` seconds given Wheel% and Speed%."""
         dt = max(1e-4, float(dt))
         w_clamped = max(0.0, min(100.0, float(wheel)))
-        s_clamped = max(0.0, min(100.0, float(speed)))
+        s_clamped = max(-100.0, min(100.0, float(speed)))
 
         self._cmd_queue.append((w_clamped, s_clamped))
         if len(self._cmd_queue) > self.latency_frames:
@@ -57,13 +57,13 @@ class KinematicCar:
 
         # Wheel > 50 steers right -> positive delta -> heading increases (y-down).
         delta_cmd = ((eff_wheel - 50.0) / 50.0) * self.max_steer_rad
-        v_cmd = (eff_speed / 100.0) * self.max_speed_mps  # forward only, never negative
+        v_cmd = (eff_speed / 100.0) * self.max_speed_mps  # below 0: reverse
 
         alpha_steer = min(1.0, dt / self.steer_tau_s)
         alpha_speed = min(1.0, dt / self.speed_tau_s)
 
         steer = state.steer_rad + (delta_cmd - state.steer_rad) * alpha_steer
-        vel = max(0.0, state.speed_mps + (v_cmd - state.speed_mps) * alpha_speed)
+        vel = state.speed_mps + (v_cmd - state.speed_mps) * alpha_speed
 
         x = state.x + vel * math.cos(state.heading) * dt
         y = state.y + vel * math.sin(state.heading) * dt

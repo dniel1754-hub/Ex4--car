@@ -143,7 +143,14 @@ def wheel_to_steering_byte(wheel: float, cfg: RealCarConfig) -> int:
 
 
 def speed_to_throttle_byte(speed: float, cfg: RealCarConfig) -> int:
-    """Map forward-only ``Speed [0..100]`` to car throttle byte (no reverse)."""
+    """Map ``Speed [-100..100]`` to the car throttle byte; below 0 is reverse (mirror of forward)."""
+    if float(speed) < 0.0:
+        r = min(100.0, -float(speed)) / 100.0
+        top = max(0, cfg.throttle_max_forward - cfg.throttle_stop)
+        base = max(0, min(top, cfg.throttle_min_forward - cfg.throttle_stop))
+        offset = int(round(base + r * (top - base)))
+        raw = (cfg.throttle_stop + offset) if cfg.invert_throttle else (cfg.throttle_stop - offset)
+        return _clamp_byte(raw, 0, 255)
     s = max(0.0, min(100.0, float(speed))) / 100.0
     top = max(0, cfg.throttle_max_forward - cfg.throttle_stop)
     base = max(0, min(top, cfg.throttle_min_forward - cfg.throttle_stop))

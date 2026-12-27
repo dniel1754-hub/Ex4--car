@@ -63,6 +63,9 @@ def create_app(config: Optional[SystemConfig] = None) -> FastAPI:
     if config is None and os.environ.get("RC_LINE_MODE"):
         # start-car-white.cmd: the white-line race mat instead of the black-line board.
         cfg.update(line_mode=os.environ["RC_LINE_MODE"])
+    if config is None and os.environ.get("RC_BACKUP_SEC"):
+        # start-car-reverse.cmd: back up (3-point turn) in hairpins the car cannot make.
+        cfg.update(backup_sec=float(os.environ["RC_BACKUP_SEC"]))
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:

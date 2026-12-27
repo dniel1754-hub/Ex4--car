@@ -12,6 +12,7 @@ from typing import Any, Deque, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
+from src.version import VERSION
 from src.car_interface import (
     CENTER_BYTE,
     FrameSource,
@@ -411,6 +412,7 @@ class RaceEngine:
                 remaining = 0.0 if self._race_finished else float(self.config.race_duration_sec)
 
             return {
+                "version": VERSION,
                 "running": self._running,
                 "recording": self._recorder is not None and self._recorder.is_open,
                 "record_enabled": self._record_enabled,
